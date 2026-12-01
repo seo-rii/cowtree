@@ -3,11 +3,9 @@
 //! inside a linked checkout instead exports that checkout's absolute GIT_DIR.
 use crate::git_runner::{exit_code, GitRunner};
 use anyhow::{ensure, Context, Result};
-use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -91,17 +89,12 @@ pub(crate) fn run(git: &GitRunner, invoking: &Path, destination: &Path, head: &s
             .strip_suffix(b"\n")
             .context("invalid Git hook path")?,
     ));
-    match fs::metadata(&file) {
-        Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {
-            programs.push(Command::new(file));
-        }
-        Err(e)
-            if e.kind() != std::io::ErrorKind::NotFound
-                && e.kind() != std::io::ErrorKind::NotADirectory =>
-        {
-            return Err(e.into())
-        }
-        _ => {}
+    let filename = CString::new(file.as_os_str().as_bytes())?;
+    // Git discovers file hooks with access(X_OK). A group or other execute
+    // bit alone does not grant the file owner execution permission.
+    // SAFETY: filename is NUL-terminated and lives throughout the call.
+    if unsafe { libc::access(filename.as_ptr(), libc::X_OK) } == 0 {
+        programs.push(Command::new(file));
     }
     if programs.is_empty() {
         return Ok(0);

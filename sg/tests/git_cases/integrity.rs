@@ -260,3 +260,23 @@ fn replay_uses_the_original_hook_context_and_preserves_a_foreign_checkout() {
         b"original-subdirectory/\n"
     );
 }
+
+#[test]
+fn hook_discovery_respects_the_callers_execute_permission() {
+    let f = Fixture::new();
+    f.configure();
+    let hooks = f.repo.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let file = hooks.join("post-checkout");
+    fs::write(&file, b"#!/bin/sh\ntouch hook-ran\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o601)).unwrap();
+    for (num, git) in [&f.original, &f.root.join("bin/git")].iter().enumerate() {
+        ok(f.cmd(git)
+            .args(["worktree", "add", "--detach"])
+            .arg(f.root.join(format!("mode{num}"))));
+    }
+    assert_eq!(
+        f.root.join("mode0/hook-ran").exists(),
+        f.root.join("mode1/hook-ran").exists()
+    );
+}

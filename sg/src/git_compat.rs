@@ -245,27 +245,44 @@ fn mutating_target(
     Ok(None)
 }
 
-fn prune_preview(args: &[OsString]) -> bool {
+/// Reconcile only known, mutating requests. Git owns help, previews and
+/// validation of unsupported arguments, all of which may be called offline.
+fn mutating_prune(args: &[OsString]) -> bool {
     let mut dry_run = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let bytes = arg.as_bytes();
         if bytes == b"--" {
-            break;
+            return !dry_run && iter.next().is_none();
         }
-        if bytes.starts_with(b"--") {
-            if b"--dry-run".starts_with(bytes) {
+        if let Some(long) = bytes.strip_prefix(b"--") {
+            if b"dry-run".starts_with(long) {
                 dry_run = true;
-            } else if b"--no-dry-run".starts_with(bytes) {
+            } else if long.starts_with(b"no-d") && b"no-dry-run".starts_with(long) {
                 dry_run = false;
-            } else if b"--expire".starts_with(bytes) {
-                iter.next();
+            } else if b"verbose".starts_with(long)
+                || (long.starts_with(b"no-v") && b"no-verbose".starts_with(long))
+            {
+                continue;
+            } else {
+                let name = long.split(|&byte| byte == b'=').next().unwrap_or_default();
+                if name.is_empty() || !b"expire".starts_with(name) {
+                    return false;
+                }
+                if name == long && iter.next().is_none() {
+                    return false;
+                }
             }
         } else if let Some(short) = bytes.strip_prefix(b"-") {
+            if short.is_empty() || !short.iter().all(|b| matches!(b, b'n' | b'v')) {
+                return false;
+            }
             dry_run |= short.contains(&b'n');
+        } else {
+            return false;
         }
     }
-    dry_run
+    !dry_run
 }
 
 pub fn dispatch(args: &[OsString]) -> Result<i32> {
@@ -282,7 +299,7 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
     if subcommand == "worktree"
         && args[call.command + 1..]
             .split_first()
-            .is_some_and(|(verb, rest)| verb == "prune" && prune_preview(rest))
+            .is_some_and(|(verb, rest)| verb == "prune" && !mutating_prune(rest))
     {
         return pass();
     }

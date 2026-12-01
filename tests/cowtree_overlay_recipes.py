@@ -91,6 +91,9 @@ def check(binary, root):
         for flag in ("--dry-run", "-vn", "--dry"):
             run(root / "bin/git", "worktree", "prune", flag)
             assert not os.path.ismount(root / "first")
+        for flag in ("-h", "--doesnt-exist", "--dry-run=invalid"):
+            run(root / "bin/git", "worktree", "prune", flag, ok=False)
+            assert not os.path.ismount(root / "first")
         run(root / "bin/git", "worktree", "prune", "--dry-run", cwd=root / "first", ok=False)
         assert not os.path.ismount(root / "first")
         run(root / "bin/git", "worktree", "prune")
