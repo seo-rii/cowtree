@@ -1,0 +1,124 @@
+# Bun and SvelteKit workspaces
+
+Enable the preset from a trusted checkout with a committed Bun lockfile. The
+preset records the commands and authorization in the common Git directory.
+Pass each local configuration file individually when enabling private copies.
+
+```sh
+cowtree enable --preset bun-sveltekit --copy-local .env.local
+cowtree add -b feature/search ../search
+cowtree run ../search -- bun run check
+cowtree run ../search -- bun run dev
+```
+
+`--copy-local` accepts an exact, repository-relative, untracked regular file.
+Its parent directories must exist in both checkouts. Destination files retain
+their own edits on subsequent prepares. Copied local files have mode 0600 and
+remain protected on removal. The copy allowlist lives under the common Git
+directory and applies to this clone.
+
+## Readiness
+
+The adapter installs with `bun install --frozen-lockfile --backend copyfile`.
+It runs the installed `@sveltejs/kit` executable with `sync` in each package
+that depends on Kit, and verifies its generated tsconfig. Bundle outputs,
+route types and local configuration stay in the destination. Source changes
+in the checked-out revision and default `src/routes` layout enter the
+readiness key. A missing recorded output triggers preparation again.
+
+Enable prints project lifecycle commands. Changing the relevant lifecycle
+scripts, Kit command, trusted dependency policy, project configuration or Bun
+path can require a new enable. Private installs that could run changed
+dependency scripts require a locally approved lockfile. A project with
+arbitrary lifecycle inputs uses destination installs on subsequent launches.
+A failed prepare retains the checkout. Fix the reported failure, then use
+`cowtree prepare PATH`.
+
+Inside `cowtree run`, a scoped Bun executable supplies copyfile and a private
+worktree cache to install, add, update and remove, including their short forms.
+Other Bun commands execute the configured binary directly. An explicit path
+to Bun, such as `/opt/bun/bin/bun`, uses that executable's own policy.
+Workspace isolation covers managed installations. Intentional external
+symlinks created by a package or the user still have their ordinary Unix
+meaning.
+
+## Dependency reuse
+
+A SHA-256 key binds a per-repository store to the adapter version, Bun runtime,
+Node version and ABI, operating system, architecture, libc, lock bytes,
+workspace layout and manifests, and install profile. Cold builds stage only
+declared package inputs, perform a frozen install with lifecycle scripts
+disabled, then inspect native modules, install scripts and symlinks before
+publishing dependency directories. The esbuild transform and Rollup parser
+probes exercise their selected platform binaries. Other native builds and
+trusted install scripts use a workspace-local install. Custom package
+configuration and environment files also take the private path. File and
+external link dependencies require a separate adapter. Text Bun locks support
+workspace layouts. Binary Bun locks support a private root-package install.
+
+A per-key OS lock serializes builders. Two per-user installation slots bound
+concurrent Bun installs across repositories. Publication flushes files,
+directories and the seal before rename. The seal includes content digests
+and an inode/ctime signature for fast detection of changed files in the
+private store. Fresh copies create independent inodes. The workspace receipt
+records the content digest of each manager-produced output. Removal checks
+the complete tree again before classifying an output as disposable. Changes
+under a dependency directory, including newly added ignored files, protect it.
+
+An overlay workspace can mount a validated warm dependency tree above its
+source lower when the origin is clean, at the requested HEAD, and has no
+private copy allowlist. The engine pins that exact tree before mounting. After
+the Git hook, the adapter checks its input key and mount ownership again.
+Changes to installation inputs prepare against the workspace's upper. Cold
+allocations and other backends prepare after the hook. Branch changes keep
+the original mounted lower pinned until the mount is retired.
+
+## Reproducing the environment checks
+
+```sh
+cargo test --locked --test cowtree_env -- --ignored
+cargo build --locked --release --bin cowtree
+python3 tests/cowtree_env_sveltekit.py /absolute/path/to/cowtree
+```
+
+The Rust fixture launches twenty real Bun preparations using one frozen
+workspace dependency graph. It checks the single publication, relative links,
+isolation, scoped Bun executable, changed-script refusal, seal tampering and
+local-file preservation.
+
+The Python fixture needs Git, Bun, Node, the npm registry and Playwright with
+Chromium. It creates a temporary home and Git repository. Its pinned SvelteKit
+project has a single route. It resolves a fresh transitive lockfile once,
+then uses those exact bytes for all three worktrees in that run. It times native checkout with frozen Bun install,
+a cold allocation and a warm allocation in sequence. Each scenario runs its
+first check and starts Vite. The warm scenario edits the route while Chromium
+is open and checks for a DOM update without a full navigation. Set
+`SIMGIT_POPULATE=overlay` in a working FUSE mount namespace to require and
+verify the warm dependency lower. The script ejects mounted worktrees and
+cleans up its fixture on success.
+
+### Linux fixture observations (2026-12-01)
+
+One sequential run used the Rust release binary on Debian 12, Linux
+6.1.0-57-cloud-amd64, ext4, Git 2.39.5, Bun 1.3.4, Node 24.22.1,
+fuse-overlayfs 1.10 and libfuse 3.14.0. The fixture pinned Kit 2.48.5,
+Svelte 5.46.1, Vite 7.2.2 and svelte-check 4.3.4. Its npm metadata/download
+cache was shared after lock resolution, and the cold/hit distinction refers
+to cowtree's source and dependency snapshots. The warm overlay's admin marker
+matched the published dependency key. Each column is elapsed seconds since
+that workspace's create request.
+
+| Scenario | Environment ready | First successful check | First Vite HTTP 200 |
+| --- | ---: | ---: | ---: |
+| Native linked worktree + frozen copyfile install | 10.737 | 30.004 | 45.535 |
+| cowtree overlay, cold | 21.130 | 28.811 | 36.272 |
+| cowtree overlay, warm dependency lower | 6.212 | 15.245 | 24.067 |
+
+Vite startup itself took 15.531, 7.460 and 8.822 seconds respectively.
+Chromium observed the warm route edit after 145 ms without a navigation.
+Both mounted worktrees ejected successfully, including the modified route.
+The server was shared and the experiment left its OS page caches in place.
+An earlier release run on the same host measured 7.262 s for native
+environment readiness and 7.589 s for the warm overlay. These individual
+observations do not establish a repeatable speedup or a percentile for a user
+project.

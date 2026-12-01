@@ -1,0 +1,540 @@
+//! Calculate the actual managed install profile. Unknown configuration and
+//! scripts stay on the destination-only path. Credentials are never serialized.
+use super::{tree, ADAPTER, INSTALL};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub(super) struct Inputs {
+    pub bun: PathBuf,
+    pub files: BTreeMap<PathBuf, Vec<u8>>,
+    pub modules: Vec<PathBuf>,
+    pub kits: Vec<PathBuf>,
+    pub scripts: Vec<(String, String)>,
+    pub key: String,
+    pub readiness_key: String,
+    pub unknown_script_inputs: bool,
+    pub authorization: String,
+    pub lock_digest: String,
+    pub reusable: bool,
+    pub private_reason: Option<&'static str>,
+}
+
+impl Inputs {
+    pub fn install(&self, cwd: &Path) -> Command {
+        let mut command = Command::new(&self.bun);
+        command.current_dir(cwd).args(INSTALL);
+        // The validated profile has fixed resolver/linker/script behavior. Keep
+        // the user's actual package configuration on the private install path.
+        if self.reusable {
+            command.env_clear().envs(base_env());
+        }
+        command
+    }
+}
+
+fn base_env() -> Vec<(OsString, OsString)> {
+    [
+        "HOME",
+        "PATH",
+        "XDG_CONFIG_HOME",
+        "BUN_INSTALL_CACHE_DIR",
+        "TMPDIR",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+    ]
+    .iter()
+    .filter_map(|&k| Some((k.into(), env::var_os(k)?)))
+    .collect()
+}
+
+fn files(project: &Path, args: &[&str]) -> Result<Vec<PathBuf>> {
+    let out = crate::git_runner::command(project)?.args(args).output()?;
+    ensure!(out.status.success(), "could not enumerate Git inputs");
+    Ok(out
+        .stdout
+        .split(|&c| c == 0)
+        .filter(|line| !line.is_empty())
+        .map(|line| PathBuf::from(OsStr::from_bytes(line)))
+        .collect())
+}
+
+pub(super) fn exe(name: &str) -> Result<PathBuf> {
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|p| {
+            p.is_absolute() && Some(p.as_os_str()) != env::var_os("COWTREE_BUN_BIN").as_deref()
+        })
+        .map(|p| p.join(name))
+        .filter(|p| p.is_file())
+        .find_map(|p| p.canonicalize().ok())
+        .with_context(|| format!("cannot locate {name} on an absolute PATH entry"))
+}
+
+fn safe_read(root: &Path, rel: &Path) -> Result<Vec<u8>> {
+    tree::real_parents(root, rel)?;
+    let path = root.join(rel);
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "regular file required at {}",
+        path.display()
+    );
+    Ok(fs::read(path)?)
+}
+
+fn hash(bytes: &[u8]) -> String {
+    crate::journal::hex(&Sha256::digest(bytes))
+}
+
+// Read lockfile metadata through Bun's JSONC loader. The fixed script runs
+// outside the repository, with config, automatic environment files and preload
+// options disabled. The executable comes from the user's absolute PATH.
+fn runtime(bun: &Path, lock: &Path) -> Result<Value> {
+    const PROBE: &str = r#"
+const info = {versions:process.versions, arch:process.arch, os:process.platform,
+    libc:process.report.getReport().header.glibcVersionRuntime ?? "musl/unknown"};
+if (process.argv[1] === "text") {
+    const contents = require("node:fs").readFileSync(0);
+    const lock = (await import("data:application/json;base64," + contents.toString("base64"),
+        {with:{type:"jsonc"}})).default;
+    info.workspaces = Object.keys(lock.workspaces ?? {});
+    info.kit = Object.values(lock.packages ?? {}).filter(x =>
+        typeof x[0] === "string" && x[0].startsWith("@sveltejs/kit@"))
+        .map(x => [x[0], x.find(v => typeof v === "string" && /^sha(256|384|512)-/.test(v)) ?? null]);
+
+    info.external = Object.values(lock.packages ?? {}).some(x => typeof x[0] !== "string" ||
+        /@(?:file:|link:|folder:|\.\.?\/|\/)/.test(x[0]));
+    info.unsealed = Object.values(lock.packages ?? {}).some(x =>
+        !x[0].includes("@workspace:") && !x.some(v => typeof v === "string" && /^sha(256|384|512)-/.test(v)));
+}
+console.log(JSON.stringify(info))"#;
+    let out = Command::new(bun)
+        .env_clear()
+        .envs(base_env())
+        .current_dir("/")
+        .args(["--no-env-file", "--config=/dev/null", "-e", PROBE, "--"])
+        .arg(if lock.ends_with("bun.lock") {
+            "text"
+        } else {
+            "binary"
+        })
+        .stdin(fs::File::open(lock)?)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "cannot read Bun runtime or frozen lock metadata with {}",
+        bun.display()
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn lifecycle(name: &str) -> bool {
+    matches!(
+        name,
+        "preinstall" | "install" | "postinstall" | "preprepare" | "prepare" | "postprepare"
+    )
+}
+
+fn has_config(path: &Path) -> Result<bool> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes.split(|c| *c == b'\n').any(|line| {
+            let s = String::from_utf8_lossy(line);
+            let s = s.trim();
+            !s.is_empty() && !s.starts_with('#') && !s.starts_with(';')
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
+    let project = project.canonicalize()?;
+    let repo: Value = serde_json::from_slice(&fs::read(common.join("cowtree/repo.json"))?)?;
+    let id = repo["repo_id"]
+        .as_str()
+        .context("missing repository identity")?;
+    let bun = exe("bun")?;
+    let lock = if project.join("bun.lock").try_exists()? {
+        "bun.lock"
+    } else {
+        "bun.lockb"
+    };
+    let lock_bytes = safe_read(&project, Path::new(lock))
+        .context("a frozen bun.lock or bun.lockb is required")?;
+    let lock_digest = hash(&lock_bytes);
+    let info = runtime(&bun, &project.join(lock))?;
+    ensure!(
+        info["external"] != true,
+        "file/link dependencies require a locally verified adapter"
+    );
+    let mut reason = None;
+    let mut unknown_script_inputs = false;
+    if lock == "bun.lockb" || info["unsealed"] == true {
+        reason = Some("binary lock or dependency with unverified integrity");
+    }
+    let mut key = Sha256::new();
+    let mut grant = Sha256::new();
+    for val in [id, ADAPTER] {
+        tree::field(&mut key, val.as_bytes());
+        tree::field(&mut grant, val.as_bytes());
+    }
+    tree::field(&mut key, serde_json::to_string(&info)?.as_bytes());
+    tree::field(
+        &mut key,
+        b"frozen,copyfile,lockfile-default-linker,ignore-scripts",
+    );
+    if let Ok(node) = exe("node") {
+        let out = Command::new(&node)
+            .env_clear()
+            .current_dir("/")
+            .args([
+                "-p",
+                "JSON.stringify([process.version,process.versions.modules,process.versions.napi])",
+            ])
+            .output()?;
+        ensure!(out.status.success(), "cannot query Node runtime");
+        tree::field(&mut key, &out.stdout);
+    }
+
+    let tracked = files(
+        &project,
+        &[
+            "ls-files",
+            "-z",
+            "--",
+            ":(glob)**/node_modules",
+            ":(glob)**/node_modules/**",
+            ":(glob)**/.svelte-kit",
+            ":(glob)**/.svelte-kit/**",
+        ],
+    )?;
+    ensure!(
+        tracked.is_empty(),
+        "tracked dependencies or generated output overlap the managed environment"
+    );
+
+    let manifests = files(
+        &project,
+        &[
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ":(glob)**/package.json",
+            ":(exclude,glob)**/node_modules/**",
+            ":(exclude,glob)**/.svelte-kit/**",
+        ],
+    )?;
+    let mut inputs = BTreeMap::new();
+    inputs.insert(PathBuf::from(lock), lock_bytes);
+    let mut modules = Vec::new();
+    let mut kits = Vec::new();
+    let mut scripts = Vec::new();
+    let mut workspaces = std::collections::BTreeSet::from([PathBuf::new()]);
+    if let Some(names) = info["workspaces"].as_array() {
+        for name in names {
+            let path = PathBuf::from(name.as_str().context("invalid workspace name")?);
+            if !path.as_os_str().is_empty() {
+                tree::relative(&path)?;
+            }
+            workspaces.insert(path);
+        }
+    }
+    let root = safe_read(&project, Path::new("package.json"))?;
+    if lock == "bun.lockb"
+        && serde_json::from_slice::<Value>(&root)?
+            .get("workspaces")
+            .is_some()
+    {
+        bail!("workspace layout requires a text bun.lock");
+    }
+    let mut manifests = manifests
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    manifests.extend(workspaces.iter().map(|p| p.join("package.json")));
+    for rel in manifests {
+        if !project.join(&rel).try_exists()? {
+            continue;
+        }
+        let bytes = safe_read(&project, &rel)?;
+        let dir = rel.parent().unwrap().to_owned();
+        let m: Value =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", rel.display()))?;
+        inputs.insert(rel.clone(), bytes);
+        if !workspaces.contains(&dir) {
+            continue;
+        }
+        modules.push(dir.join("node_modules"));
+        let kit = ["devDependencies", "dependencies"]
+            .into_iter()
+            .any(|s| m[s].get("@sveltejs/kit").is_some());
+        if kit {
+            tree::field(&mut grant, b"run svelte-kit sync");
+            tree::field(&mut grant, dir.as_os_str().as_bytes());
+            tree::field(&mut grant, info["kit"].to_string().as_bytes());
+            if lock == "bun.lockb" {
+                tree::field(&mut grant, lock_digest.as_bytes());
+            }
+            kits.push(dir.clone());
+        }
+        for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+            if let Some(deps) = m[group].as_object() {
+                for version in deps.values().filter_map(Value::as_str) {
+                    ensure!(
+                        !["file:", "link:", "../", "./", "/", "~/"]
+                            .iter()
+                            .any(|p| version.starts_with(p)),
+                        "file/link dependency in {}; use a declared Bun workspace dependency",
+                        rel.display()
+                    );
+                }
+            }
+        }
+        if let Some(bin) = m.get("bin") {
+            let entries = match bin {
+                Value::String(path) => vec![path.as_str()],
+                Value::Object(map) => map
+                    .values()
+                    .map(|v| v.as_str().context("invalid package bin path"))
+                    .collect::<Result<Vec<_>>>()?,
+                _ => bail!("invalid package bin in {}", rel.display()),
+            };
+            for executable in entries {
+                let path = dir.join(executable.strip_prefix("./").unwrap_or(executable));
+                let bytes = safe_read(&project, &path)?;
+                if project.join(&path).metadata()?.mode() & 0o111 == 0 {
+                    reason = Some("workspace bin requires executable mode preparation");
+                }
+                if m["name"] == "@sveltejs/kit" {
+                    tree::field(&mut grant, &bytes);
+                }
+                inputs.insert(path, bytes);
+            }
+        }
+        for name in [
+            "trustedDependencies",
+            "patchedDependencies",
+            "overrides",
+            "resolutions",
+        ] {
+            if let Some(value) = m.get(name) {
+                tree::field(&mut grant, rel.as_os_str().as_bytes());
+                tree::field(&mut grant, name.as_bytes());
+                tree::field(&mut grant, value.to_string().as_bytes());
+                if name == "patchedDependencies"
+                    || (name == "trustedDependencies"
+                        && value.as_array().is_none_or(|a| !a.is_empty()))
+                {
+                    reason = Some("package patches or trusted dependency scripts");
+                }
+            }
+        }
+        if let Some(map) = m["scripts"].as_object() {
+            for (name, script) in map.iter().filter(|(s, _)| lifecycle(s)) {
+                let script = script
+                    .as_str()
+                    .context("invalid package lifecycle script")?;
+                scripts.push((format!("{} {name}", rel.display()), script.to_owned()));
+                tree::field(&mut grant, rel.as_os_str().as_bytes());
+                tree::field(&mut grant, name.as_bytes());
+                tree::field(&mut grant, script.as_bytes());
+                if !(kit
+                    && name == "prepare"
+                    && matches!(
+                        script.trim(),
+                        "svelte-kit sync" | "svelte-kit sync || echo ''"
+                    ))
+                {
+                    reason = Some("project lifecycle scripts");
+                    unknown_script_inputs = true;
+                }
+            }
+        }
+        for cfg in [
+            "svelte.config.js",
+            "svelte.config.ts",
+            "svelte.config.mjs",
+            "svelte.config.cjs",
+            "vite.config.js",
+            "vite.config.ts",
+            "vite.config.mjs",
+            "vite.config.mts",
+        ] {
+            let r = dir.join(cfg);
+            if kit && project.join(&r).try_exists()? {
+                let bytes = safe_read(&project, &r)?;
+                tree::field(&mut grant, r.as_os_str().as_bytes());
+                tree::field(&mut grant, &bytes);
+                tree::field(&mut key, r.as_os_str().as_bytes());
+                tree::field(&mut key, &bytes);
+            }
+        }
+    }
+    ensure!(
+        modules.len() == workspaces.len(),
+        "a locked workspace is missing its package.json"
+    );
+    for (rel, bytes) in &inputs {
+        tree::field(&mut key, rel.as_os_str().as_bytes());
+        tree::field(&mut key, bytes);
+    }
+    let mut configs = vec![
+        PathBuf::from("/etc/npmrc"),
+        PathBuf::from("/etc/bunfig.toml"),
+    ];
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        configs.extend([
+            home.join(".npmrc"),
+            home.join(".bunfig.toml"),
+            home.join(".config/.bunfig.toml"),
+        ]);
+    }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+        configs.push(PathBuf::from(xdg).join(".bunfig.toml"));
+    }
+    for name in [
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "npm_config_globalconfig",
+    ] {
+        if let Some(path) = env::var_os(name) {
+            configs.push(PathBuf::from(path));
+        }
+    }
+    for name in [
+        "bunfig.toml",
+        ".npmrc",
+        "pnpm-workspace.yaml",
+        ".env",
+        ".env.local",
+        ".env.development",
+        ".env.production",
+        ".env.test",
+    ] {
+        let rel = Path::new(name);
+        if project.join(rel).try_exists()? {
+            let bytes = safe_read(&project, rel)?;
+            // A change to project resolver configuration can expand executable scope.
+            // Scope binding is private, repo-specific, and never logs configuration.
+            if !name.starts_with(".env") {
+                tree::field(&mut grant, name.as_bytes());
+                tree::field(&mut grant, &bytes);
+            }
+            configs.push(project.join(rel));
+        }
+    }
+    for path in configs {
+        if has_config(&path)? {
+            reason = Some("custom package-manager or environment configuration");
+            let meta = path.metadata()?;
+            if path.starts_with(&project) {
+                // A private digest distinguishes effective checkout-local configuration.
+                tree::field(
+                    &mut key,
+                    path.strip_prefix(&project)?.as_os_str().as_bytes(),
+                );
+                tree::field(&mut key, &meta.ctime().to_le_bytes());
+                tree::field(&mut key, &meta.ctime_nsec().to_le_bytes());
+            } else {
+                // Track edits to private user settings without reading credentials into the key.
+                tree::field(&mut key, path.as_os_str().as_bytes());
+                tree::field(&mut key, &meta.ctime().to_le_bytes());
+                tree::field(&mut key, &meta.ctime_nsec().to_le_bytes());
+            }
+        }
+    }
+    for (k, v) in env::vars_os().collect::<BTreeMap<_, _>>() {
+        let name = k.to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("npm_config_")
+            || name.starts_with("bun_install_")
+            || matches!(
+                name.as_str(),
+                "node_env" | "bun_options" | "bunfig" | "bun_env" | "node_auth_token" | "npm_token"
+            )
+        {
+            if matches!(
+                name.as_str(),
+                "npm_config_user_agent" | "npm_config_node_gyp" | "bun_install_cache_dir"
+            ) {
+                continue;
+            }
+            reason = Some("custom package-manager environment");
+            tree::field(&mut key, name.as_bytes());
+            if !["token", "auth", "password", "secret", "key"]
+                .iter()
+                .any(|p| name.contains(p))
+            {
+                tree::field(&mut key, v.as_os_str().as_bytes());
+            }
+        }
+    }
+    let key = crate::journal::hex(&key.finalize());
+    let mut ready = Sha256::new();
+    tree::field(&mut ready, key.as_bytes());
+    if !kits.is_empty() {
+        // SvelteKit's generated types depend on the checked-out route layout.
+        // Keep checkout identity out of the reusable dependency snapshot key.
+        for args in [
+            vec!["rev-parse", "--verify", "HEAD"],
+            vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                "HEAD",
+                "--",
+                ":(glob)**/src/routes/**",
+            ],
+        ] {
+            let out = crate::git_runner::command(&project)?.args(args).output()?;
+            ensure!(
+                out.status.success(),
+                "cannot inspect SvelteKit checkout inputs"
+            );
+            tree::field(&mut ready, &out.stdout);
+        }
+        for rel in files(
+            &project,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ":(glob)**/src/routes/**",
+            ],
+        )? {
+            tree::field(&mut ready, rel.as_os_str().as_bytes());
+            tree::field(&mut ready, &safe_read(&project, &rel)?);
+        }
+    }
+    Ok(Inputs {
+        bun,
+        files: inputs,
+        modules,
+        kits,
+        scripts,
+        key,
+        readiness_key: crate::journal::hex(&ready.finalize()),
+        unknown_script_inputs,
+        authorization: crate::journal::hex(&grant.finalize()),
+        lock_digest,
+        reusable: reason.is_none(),
+        private_reason: reason,
+    })
+}

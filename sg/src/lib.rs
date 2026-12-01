@@ -57,6 +57,7 @@
 //! ```
 
 mod commands;
+pub mod environment;
 pub(crate) mod journal;
 pub mod git_runner;
 

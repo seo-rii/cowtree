@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Exercise a pinned SvelteKit project in real worktrees, including browser HMR.
+
+Usage: python3 tests/cowtree_env_sveltekit.py /path/to/cowtree
+Requires Git, Bun, Node, a reachable npm registry, and Playwright Chromium.
+All install, user-state, and cache writes land in the temporary fixture.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.request import urlopen
+
+from playwright.sync_api import sync_playwright
+
+
+def exercise(binary, root):
+    project = root / "project"
+    project.mkdir()
+    home = root / "home"
+    home.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(home)}
+
+    if "SIMGIT_POPULATE" in os.environ:
+        env["SIMGIT_POPULATE"] = os.environ["SIMGIT_POPULATE"]
+
+    def run(*args, cwd=project):
+        return subprocess.run(args, cwd=cwd, env=env, check=True, text=True,
+                              stdout=subprocess.PIPE).stdout
+
+    manifest = {
+        "name": "cowtree-sveltekit-fixture", "private": True, "type": "module",
+        "scripts": {"check": "svelte-check --tsconfig ./tsconfig.json",
+                    "dev": "vite dev", "prepare": "svelte-kit sync"},
+        "devDependencies": {
+            "@sveltejs/kit": "2.48.5", "@sveltejs/vite-plugin-svelte": "6.2.1",
+            "svelte": "5.46.1", "svelte-check": "4.3.4", "typescript": "5.9.3",
+            "vite": "7.2.2", "@types/node": "24.10.1",
+        },
+    }
+    files = {
+        "package.json": json.dumps(manifest),
+        ".gitignore": "node_modules\n.svelte-kit\n",
+        "tsconfig.json": '{"extends":"./.svelte-kit/tsconfig.json","compilerOptions":{"skipLibCheck":true,"moduleResolution":"bundler"}}',
+        "svelte.config.js": "export default {};",
+        "vite.config.js": "import {sveltekit} from '@sveltejs/kit/vite'; export default {plugins:[sveltekit()]};",
+        "src/app.html": "<html lang='en'><head>%sveltekit.head%</head><body><div>%sveltekit.body%</div></body></html>",
+        "src/routes/+page.svelte": "<script>import {onMount} from 'svelte'; onMount(() => document.body.dataset.mounted='yes');</script><h1>first version</h1>",
+    }
+    for rel, value in files.items():
+        path = project / rel
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(value)
+    run("git", "init", "-q")
+    run("bun", "install", "--lockfile-only", "--ignore-scripts")
+    run("git", "add", ".")
+    run("git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-qm", "fixture")
+    run(binary, "enable", "--preset", "bun-sveltekit")
+    observations = []
+    for name in ["native", "cold", "warm"]:
+        target = root / name
+        start = time.monotonic()
+        if name == "native":
+            run("git", "worktree", "add", "-q", "--detach", target)
+            run("bun", "install", "--frozen-lockfile", "--backend", "copyfile", cwd=target)
+            record = {"backend": "git", "dependency_snapshot": None}
+        else:
+            result = run(binary, "--json", "add", "--detach", target)
+            record = json.loads(result)
+            if name == "warm" and env.get("SIMGIT_POPULATE") == "overlay":
+                assert "overlay" in record["backend"], record
+                admin = Path(run("git", "rev-parse", "--absolute-git-dir", cwd=target).strip())
+                assert record["dependency_snapshot"] == (admin / "cowtree-dependency-lower").read_text()
+        ready = time.monotonic()
+        run("bun", "run", "check", cwd=target)
+        observations.append({
+            "scenario": name, "backend": record.get("backend"),
+            "dependency_snapshot": record.get("dependency_snapshot"),
+            "ready_s": round(ready - start, 3),
+            "first_check_s": round(time.monotonic() - start, 3),
+        })
+
+        check_dev(target, env, observations[-1], start, files["src/routes/+page.svelte"])
+    assert (root / "cold/src/routes/+page.svelte").read_text() == files["src/routes/+page.svelte"]
+    return observations
+
+
+def check_dev(target, env, row, creation_started, original_page):
+    warm = target
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    start = time.monotonic()
+    server = subprocess.Popen(["bun", "run", "dev", "--host", "127.0.0.1", "--port", str(port),
+                               "--strictPort"], cwd=warm, env=env, start_new_session=True,
+                              stdout=subprocess.DEVNULL)
+    try:
+        while time.monotonic() - start < 60 and server.poll() is None:
+            try:
+                with urlopen(url, timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except OSError:
+                time.sleep(.1)
+        if server.poll() is not None or time.monotonic() - start >= 60:
+            raise RuntimeError("dev server did not become ready")
+        row["dev_ready_s"] = round(time.monotonic() - start, 3)
+        row["first_dev_s"] = round(time.monotonic() - creation_started, 3)
+        if row["scenario"] != "warm":
+            return
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            page.on("pageerror", lambda error: print("Browser error:", error, flush=True))
+            page.on("console", lambda message: print("Browser:", message.text, flush=True) if message.type=="error" else None)
+            page.goto(url)
+            page.wait_for_selector("h1:text('first version')")
+            page.wait_for_selector("body[data-mounted=yes]")
+            page.evaluate("window.hmrStayedOnPage = true")
+            start = time.monotonic()
+            (warm / "src/routes/+page.svelte").write_text(original_page.replace("first version","updated version"))
+            page.wait_for_selector("h1:text('updated version')", timeout=15000)
+            assert page.evaluate("window.hmrStayedOnPage"), "full navigation during HMR"
+            row["hmr_s"] = round(time.monotonic() - start, 3)
+            browser.close()
+    finally:
+        if server.poll() is None:
+            os.killpg(server.pid, signal.SIGTERM)
+        server.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    root = Path(tempfile.mkdtemp(prefix="cowtree-kit-"))
+    binary = str(args.binary.resolve())
+    try:
+        print(json.dumps(exercise(binary, root), indent=2))
+    finally:
+        for name in ("cold", "warm"):
+            path = root / name
+            if os.path.ismount(path):
+                subprocess.run([binary, "eject", path], check=True, cwd=root / "project",
+                               env={"PATH": os.environ["PATH"], "HOME": str(root / "home")})
+        if (root / "project/.git/cowtree").exists() and any(os.path.ismount(root / n) for n in ("cold", "warm")):
+            raise RuntimeError(f"preserving mounted fixture {root}")
+        shutil.rmtree(root)
