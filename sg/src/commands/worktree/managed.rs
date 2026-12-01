@@ -1,6 +1,6 @@
 //! Preserve the simgit entry points when a repository opts in to cowtree.
-use super::registry::{lookup_worktree_target, TargetLookup};
-use super::repo::{default_worktree_path, git_output_common};
+use super::registry::worktree_path_for_branch;
+use super::repo::{canonical_path, default_worktree_path, git_output_common};
 use super::{emit, RepoContext, WorktreeAdd, WorktreeRemove, WorktreeRun};
 use crate::engine::{self, CreateRequest, GitContext, RemovePolicy};
 use anyhow::{ensure, Context, Result};
@@ -136,20 +136,27 @@ pub(super) fn launch(repo: &RepoContext, cwd: &Path, args: &WorktreeRun) -> Resu
     if !repo.common_git_dir.join("cowtree").is_dir() {
         return Ok(None);
     }
-    let Some(spec) = args
-        .path
-        .as_deref()
-        .and_then(Path::to_str)
-        .or(args.branch.as_deref())
-    else {
-        return Ok(None);
-    };
-    let TargetLookup::Found(path) = lookup_worktree_target(repo, Some(spec))? else {
-        return Ok(None);
+    let path = match (&args.branch, &args.path) {
+        (Some(branch), _) => {
+            let Some(path) = worktree_path_for_branch(repo, branch)? else {
+                return Ok(None);
+            };
+            path
+        }
+        (None, Some(path)) => canonical_path(&cwd.join(path)),
+        (None, None) => return Ok(None),
     };
     let ctx = GitContext::discover(cwd)?;
     if !engine::managed(&ctx, &path)? {
         return Ok(None);
+    }
+    if let (Some(branch), Some(given)) = (&args.branch, &args.path) {
+        ensure!(
+            canonical_path(&cwd.join(given)) == canonical_path(&path),
+            "--path {} does not match the workspace registered for branch '{branch}' at {}",
+            given.display(),
+            path.display()
+        );
     }
     ensure!(
         args.base.is_none()

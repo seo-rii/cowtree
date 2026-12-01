@@ -7,6 +7,29 @@ use std::process::{Command, Output};
 
 const LATEST: &str = "9.9.9";
 
+// Parallel fixture subprocesses can briefly inherit a writer to a freshly
+// copied executable between fork and exec. Retry only this transient spawn
+// error. A successfully started test command always runs once.
+trait FixtureExec {
+    fn fixture_output(&mut self) -> std::io::Result<Output>;
+}
+impl FixtureExec for Command {
+    fn fixture_output(&mut self) -> std::io::Result<Output> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.output() {
+                Err(err)
+                    if err.raw_os_error() == Some(libc::ETXTBSY)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 /// A signed release on disk, a copy of the simgit under test installed the
 /// way `install.sh` installs it, and a `curl` first on `PATH` that answers
 /// as GitHub does: the `releases/latest` redirect, and each release asset.
@@ -98,7 +121,7 @@ impl FakeRelease {
     fn run(&self, args: &[&str]) -> Output {
         self.command(&self.installed.join("simgit"))
             .args(args)
-            .output()
+            .fixture_output()
             .unwrap()
     }
 
@@ -224,7 +247,7 @@ fn update_check_names_a_missing_curl() {
         .command(&fixture.installed.join("simgit"))
         .env("PATH", fixture.root.join("no-tools"))
         .args(["--json", "update", "--check"])
-        .output()
+        .fixture_output()
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -303,7 +326,7 @@ fn update_is_a_no_op_when_already_current() {
         .command(&fixture.installed.join("simgit"))
         .env("SIMGIT_TEST_LATEST", "0.0.1")
         .args(["--json", "update"])
-        .output()
+        .fixture_output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -336,7 +359,7 @@ fn update_refuses_homebrew_and_cargo_installs() {
             .command(&binary)
             .env("CARGO_HOME", fixture.root.join("cargo"))
             .arg("update")
-            .output()
+            .fixture_output()
             .unwrap();
         assert!(!output.status.success());
         assert!(stderr(&output).contains(command), "{}", stderr(&output));
@@ -357,7 +380,11 @@ fn update_replaces_the_target_of_a_symlinked_binary() {
     fs::create_dir(&links).unwrap();
     let link = links.join("simgit");
     std::os::unix::fs::symlink(fixture.installed.join("simgit"), &link).unwrap();
-    let output = fixture.command(&link).arg("update").output().unwrap();
+    let output = fixture
+        .command(&link)
+        .arg("update")
+        .fixture_output()
+        .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(fs::symlink_metadata(&link)
         .unwrap()
@@ -475,7 +502,7 @@ fn notice_never_reaches_json_or_piped_output() {
         .env_remove("CI")
         .current_dir(&fixture.root)
         .arg("doctor")
-        .output()
+        .fixture_output()
         .unwrap();
     assert!(piped.status.success());
     assert!(
@@ -590,7 +617,7 @@ fn update_run_as_sg_replaces_only_sg() {
     fixture.publish(LATEST, &fixture.keys);
     fs::remove_file(fixture.installed.join("simgit")).unwrap();
     let sg = fixture.installed.join("sg");
-    let output = fixture.command(&sg).arg("update").output().unwrap();
+    let output = fixture.command(&sg).arg("update").fixture_output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!fixture.installed.join("simgit").exists());
     assert_eq!(fixture.version_of(&sg), format!("simgit {LATEST}"));
@@ -616,7 +643,7 @@ fn update_check_reads_homebrews_formula_for_a_homebrew_install() {
         .command(&binary)
         .env("SIMGIT_TEST_FORMULA", "9.9.8")
         .args(["--json", "update", "--check"])
-        .output()
+        .fixture_output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -642,7 +669,7 @@ fn update_check_reads_crates_io_for_a_cargo_install() {
         .env("CARGO_HOME", fixture.root.join("cargo"))
         .env("SIMGIT_TEST_CRATE", "9.9.7")
         .args(["--json", "update", "--check"])
-        .output()
+        .fixture_output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

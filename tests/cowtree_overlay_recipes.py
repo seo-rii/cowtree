@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Run checkout recipe differentials against actual Linux FUSE mounts."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def check(binary, root):
+    repo = root / "repo"
+    repo.mkdir()
+    env = {**os.environ, "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1",
+           "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "cfg")}
+    env.pop("SIMGIT_POPULATE", None)
+
+    def run(*args, cwd=repo, force=False, mask=0o022, ok=True, data=None):
+        current = dict(env)
+        if force:
+            current["SIMGIT_POPULATE"] = "overlay"
+        out = subprocess.run(args, cwd=cwd, env=current, umask=mask, capture_output=True, input=data)
+        assert (out.returncode == 0) == ok, (args, out.stderr, out.stdout)
+        return out.stdout
+
+    def git(*args, **kwargs):
+        return run("git", *args, **kwargs)
+
+    def add(name, *, cwd=repo, force=True, mask=0o022):
+        return json.loads(run(binary, "--json", "add", "--detach", root / name, "HEAD",
+                              cwd=cwd, force=force, mask=mask))
+
+    try:
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@invalid.example")
+        (repo / "tracked").write_bytes(b"original\n")
+        git("add", ".")
+        git("commit", "-qm", "first")
+        run(binary, "setup", "--git", shutil.which("git"), "--shim-dir", root / "bin")
+        run(binary, "enable")
+        first = add("first")
+        assert first["backend"] == "overlay"
+        assert git("rev-parse", "--verify", "ORIG_HEAD", cwd=root / "first") == git("rev-parse", "HEAD")
+        restricted = add("restricted", mask=0o077)
+        git("worktree", "add", "-q", "--detach", root / "native-mask", mask=0o077)
+        assert first["source_snapshot"] != restricted["source_snapshot"]
+        assert (root / "restricted/tracked").stat().st_mode == (root / "native-mask/tracked").stat().st_mode
+        assert (root / "restricted/tracked").stat().st_mode & 0o077 == 0
+
+        old = git("rev-parse", "HEAD:tracked").strip()
+        new = git("hash-object", "-w", "--stdin", data=b"replacement\n").strip()
+        git("replace", old, new)
+        replaced = add("replaced", force=False)
+        git("worktree", "add", "-q", "--detach", root / "native-replace")
+        assert replaced["backend"] == "git-checkout"
+        assert replaced["source_snapshot"] is None
+        assert (root / "replaced/tracked").read_bytes() == (root / "native-replace/tracked").read_bytes() == b"replacement\n"
+        git("replace", "-d", old)
+
+        git("config", "extensions.worktreeConfig", "true")
+        git("config", "--worktree", "core.autocrlf", "false")
+        git("worktree", "add", "-q", "--detach", root / "donor")
+        git("config", "--worktree", "core.autocrlf", "true", cwd=root / "donor")
+        add("from-linked", cwd=root / "donor")
+        git("worktree", "add", "-q", "--detach", root / "native-linked", cwd=root / "donor")
+        assert (root / "from-linked/tracked").read_bytes() == (root / "native-linked/tracked").read_bytes() == b"original\r\n"
+
+        # Refusal must precede both registration and branch creation. Automatic
+        # backend selection can use any compatible checkout for these entries.
+        comma = root / "with,comma"
+        run(binary, "add", "-b", "uncreated", comma, "HEAD", force=True, ok=False)
+        assert not comma.exists()
+        git("show-ref", "--verify", "--quiet", "refs/heads/uncreated", ok=False)
+        assert add("with,comma", force=False)["backend"] != "overlay"
+        d = repo / "layer"
+        d.mkdir()
+        (d / ".wh.entry").write_bytes(b"whiteout name")
+        (d / "entry").write_bytes(b"regular name")
+        git("add", ".")
+        git("commit", "-qm", "tracked names")
+        run(binary, "add", "-b", "uncreated", root / "uncreated", "HEAD", force=True, ok=False)
+        assert not (root / "uncreated").exists()
+        git("show-ref", "--verify", "--quiet", "refs/heads/uncreated", ok=False)
+        assert add("whiteout", force=False)["backend"] != "overlay"
+        assert (root / "whiteout/layer/.wh.entry").read_bytes() == b"whiteout name"
+        assert (root / "whiteout/layer/entry").read_bytes() == b"regular name"
+
+        run("fusermount3", "-u", root / "first")
+        for flag in ("--dry-run", "-vn", "--dry"):
+            run(root / "bin/git", "worktree", "prune", flag)
+            assert not os.path.ismount(root / "first")
+        for flag in ("-h", "--doesnt-exist", "--dry-run=invalid"):
+            run(root / "bin/git", "worktree", "prune", flag, ok=False)
+            assert not os.path.ismount(root / "first")
+        run(root / "bin/git", "worktree", "prune", "--dry-run", cwd=root / "first", ok=False)
+        assert not os.path.ismount(root / "first")
+        run(root / "bin/git", "worktree", "prune")
+        assert os.path.ismount(root / "first")
+    finally:
+        for item in root.iterdir():
+            if os.path.ismount(item):
+                subprocess.run(["fusermount3", "-u", item], check=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3:
+        check(Path(sys.argv[1]), Path(sys.argv[2]))
+    else:
+        with tempfile.TemporaryDirectory(prefix="cowtree-recipes-") as temp:
+            subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "--propagation",
+                            "private", sys.executable, __file__, Path(sys.argv[1]).resolve(), temp],
+                           check=True)
+        print("PASS: FUSE checkout recipes, path eligibility, ORIG_HEAD and prune previews")

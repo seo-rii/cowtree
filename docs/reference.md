@@ -359,15 +359,12 @@ and `hook` refuse such a lock, and the allocation lock a killed allocation
 leaves (below), saying that its process is no longer running and naming that
 command.
 
-Once the command has started, `run` handles signals the way a shell handles a
-foreground job, and always waits for the command, releases the lock, and exits
-with the command's status (`128 + signal` when a signal killed it). Ctrl-C and
-Ctrl-\ reach the command directly through the terminal's process group, so
-`run` ignores SIGINT and SIGQUIT and leaves the outcome to the command: one that
-traps Ctrl-C and finishes its work decides the exit status. SIGTERM and SIGHUP
-sent to `run` are forwarded to the command, so stopping `run` stops what it
-launched instead of orphaning it. A signal sent to the whole process group also
-reaches the command directly, so it can see that SIGTERM or SIGHUP twice.
+Once the command has started, `run` waits for it, releases the lock and exits
+with the command's status. A command killed by a signal yields `128 + signal`.
+SIGINT, SIGQUIT, SIGTERM and SIGHUP sent to the launcher PID are forwarded
+to the child. On Linux a keyboard interrupt from the terminal reaches the
+foreground process group directly. When a supervisor sends a signal to the
+whole group, a child can receive both the direct signal and the forwarded one.
 
 The command starts in the workspace with `PWD` set to its path, not the
 caller's. `run` exits as follows:

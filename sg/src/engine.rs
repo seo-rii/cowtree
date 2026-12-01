@@ -16,6 +16,7 @@ use std::process::{Command, ExitStatus};
 use uuid::Uuid;
 
 mod lifecycle;
+pub(crate) use lifecycle::recover_entry_at;
 pub use lifecycle::{
     eject, gc, reconcile, recover_entry, remove, remove_path, run, set_user_lock, RemovePolicy,
     RemoveReport,
@@ -53,6 +54,8 @@ pub struct WorkspaceHandle {
     pub path: PathBuf,
     #[serde(with = "journal::path")]
     pub git_admin_dir: PathBuf,
+    #[serde(default, with = "journal::path", skip_serializing_if = "empty_path")]
+    pub hook_invocation_cwd: PathBuf,
     pub backend: String,
     pub lifecycle: String,
     pub git_readiness: String,
@@ -72,6 +75,10 @@ pub struct WorkspaceHandle {
     pub head_at_creation: Option<String>,
 }
 
+fn empty_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
+
 pub trait EventSink {
     fn transition(&self, workspace: &WorkspaceHandle);
 }
@@ -89,19 +96,26 @@ pub fn default_level(c: &GitContext) -> Result<ReadyLevel> {
     Ok(crate::project::load_project(c)?.level)
 }
 
-fn repo_identity(c: &GitContext) -> Result<String> {
-    let root = store(c);
-    let lock = journal::lock(&root.join("locks/repo"))?;
-    lock.lock()?;
-    let file = root.join("repo.json");
-    let state = match std::env::var_os("XDG_STATE_HOME")
+fn repository_index() -> Result<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-    {
-        Some(p) => p.join("cowtree/repositories"),
-        None => bail!("cannot locate user state directory"),
-    };
+        .map(|p| p.join("cowtree/repositories"))
+        .context("cannot locate user state directory")
+}
+
+fn repo_lock(c: &GitContext) -> Result<File> {
+    let lock = journal::lock(&store(c).join("locks/repo"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+// Caller holds the repository lock while publishing the first workspace intent
+// or enabling creation. Disable can then safely retire the last index entry.
+fn repo_identity(c: &GitContext) -> Result<String> {
+    let file = store(c).join("repo.json");
+    let state = repository_index()?;
     let id = if file.try_exists()? {
         let v: serde_json::Value = journal::read(&file)?;
         ensure!(v["schema"] == 1, "unsupported cowtree repository schema");
@@ -121,11 +135,28 @@ fn repo_identity(c: &GitContext) -> Result<String> {
     if index.try_exists()? {
         let old = fs::read(&index)?;
         let old = Path::new(OsStr::from_bytes(&old));
-        ensure!(
-            old == c.common_dir || !old.try_exists()?,
-            "repository UUID collision with {}",
-            old.display()
-        );
+        if old != c.common_dir && old.try_exists()? {
+            let identity = old.join("cowtree/repo.json");
+            if identity.try_exists()? {
+                let occupant: serde_json::Value = journal::read(&identity)?;
+                let other = occupant["repo_id"]
+                    .as_str()
+                    .context("missing repository UUID")?;
+                journal::checked_uuid(other)?;
+                ensure!(
+                    occupant["schema"] == 1 && other != id,
+                    "repository UUID collision with {}",
+                    old.display()
+                );
+            } else {
+                let occupant = GitContext::from_runner(c.git.clone(), old, &[])?;
+                ensure!(
+                    occupant.common_dir == old,
+                    "cannot identify the repository at the former location {}",
+                    old.display()
+                );
+            }
+        }
     }
     if fs::read(&index).ok().as_deref() != Some(c.common_dir.as_os_str().as_bytes()) {
         journal::write(&index, c.common_dir.as_os_str().as_bytes())?;
@@ -134,20 +165,81 @@ fn repo_identity(c: &GitContext) -> Result<String> {
 }
 
 pub fn enable(c: &GitContext, preset: Option<&str>) -> Result<()> {
-    repo_identity(c)?;
-    if let Some(preset) = preset {
-        ensure!(preset == "bun-sveltekit", "unsupported preset {preset}");
-        let top = git_path(c.command().args(["rev-parse", "--show-toplevel"]))?;
-        environment::enable(&c.common_dir, &top)?;
-    }
-    journal::write(&store(c).join("enabled"), b"1\n")
+    enable_with_paths(c, preset, &[])
 }
-pub fn disable(c: &GitContext) -> Result<()> {
-    match fs::remove_file(store(c).join("enabled")) {
-        Ok(()) => Ok(File::open(store(c))?.sync_all()?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+
+pub(crate) fn enable_with_paths(
+    c: &GitContext,
+    preset: Option<&str>,
+    paths: &[PathBuf],
+) -> Result<()> {
+    ensure!(
+        preset.is_none() || preset == Some("bun-sveltekit"),
+        "unsupported preset"
+    );
+    ensure!(
+        paths.is_empty() || preset.is_some(),
+        "--copy-local requires the bun-sveltekit preset"
+    );
+    let _lock = repo_lock(c)?;
+    repo_identity(c)?;
+    let publish = || -> Result<()> {
+        let marker = if preset.is_some() {
+            let top = git_path(c.command().args(["rev-parse", "--show-toplevel"]))?;
+            environment::enable_with_paths(&c.common_dir, &top, paths)?;
+            b"bun-sveltekit\n".as_slice()
+        } else {
+            b"git\n"
+        };
+        journal::write(&store(c).join("enabled"), marker)
+    };
+    if let Err(error) = publish() {
+        forget_if_unused(c)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn default_environment(c: &GitContext, grant: bool) -> Result<bool> {
+    match fs::read(store(c).join("enabled")) {
+        Ok(bytes) => match bytes.as_slice() {
+            b"git\n" => Ok(false),
+            b"1\n" | b"bun-sveltekit\n" => Ok(grant),
+            _ => bail!("unknown cowtree enable marker"),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+fn forget_if_unused(c: &GitContext) -> Result<()> {
+    if enabled(c) || !workspaces(c)?.is_empty() || !store(c).join("repo.json").try_exists()? {
+        return Ok(());
+    }
+    let identity: serde_json::Value = journal::read(&store(c).join("repo.json"))?;
+    let id = identity["repo_id"]
+        .as_str()
+        .context("missing repository UUID")?;
+    journal::checked_uuid(id)?;
+    let state = repository_index()?;
+    let lock = journal::lock(&state.join(format!(".{id}.lock")))?;
+    lock.lock()?;
+    let entry = state.join(id);
+    if entry.try_exists()? && fs::read(&entry)? == c.common_dir.as_os_str().as_bytes() {
+        fs::remove_file(entry)?;
+        File::open(state)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub fn disable(c: &GitContext) -> Result<()> {
+    let _lock = repo_lock(c)?;
+    match fs::remove_file(store(c).join("enabled")) {
+        Ok(()) => File::open(store(c))?.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    forget_if_unused(c)
 }
 
 fn code(s: ExitStatus) -> i32 {
@@ -218,11 +310,25 @@ fn stage(
         w,
     )?;
     journal::save(&manifest(c, w), w)?;
+    if retired(phase) && !enabled(c) {
+        let _lock = repo_lock(c)?;
+        forget_if_unused(c)?;
+    }
     events.transition(w);
     Ok(())
 }
 
+pub(crate) fn retired(phase: &str) -> bool {
+    matches!(phase, "rejected" | "removed" | "ejected")
+}
+
 pub fn workspaces(c: &GitContext) -> Result<Vec<WorkspaceHandle>> {
+    let mut found = allocation_history(c)?;
+    found.retain(|w| !retired(&w.lifecycle));
+    Ok(found)
+}
+
+pub(crate) fn allocation_history(c: &GitContext) -> Result<Vec<WorkspaceHandle>> {
     let dir = store(c).join("workspaces");
     if !dir.try_exists()? {
         return Ok(vec![]);
@@ -233,31 +339,36 @@ pub fn workspaces(c: &GitContext) -> Result<Vec<WorkspaceHandle>> {
         if p.extension() != Some(OsStr::new("json")) {
             continue;
         }
-        let mut w: WorkspaceHandle = journal::read(&p)?;
-        ensure!(w.schema == 1, "unsupported workspace schema");
-        journal::checked_uuid(&w.operation_id)?;
-        journal::checked_uuid(&w.workspace_id)?;
-        ensure!(p == manifest(c, &w), "invalid manifest identity");
-        let op: WorkspaceHandle = journal::read(
-            &store(c)
-                .join("operations")
-                .join(format!("{}.json", w.operation_id)),
-        )?;
-        ensure!(
-            op.schema == 1
-                && op.workspace_id == w.workspace_id
-                && op.path == w.path
-                && op.repo_id == w.repo_id
-                && op.operation_id == w.operation_id,
-            "invalid operation identity"
-        );
-        w = op;
-        if !matches!(w.lifecycle.as_str(), "rejected" | "removed" | "ejected") {
-            found.push(w)
-        }
+        found.push(read_workspace(c, &p)?);
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+pub(crate) fn allocation_by_id(c: &GitContext, id: &str) -> Result<WorkspaceHandle> {
+    journal::checked_uuid(id)?;
+    read_workspace(c, &store(c).join("workspaces").join(format!("{id}.json")))
+}
+
+fn read_workspace(c: &GitContext, p: &Path) -> Result<WorkspaceHandle> {
+    let w: WorkspaceHandle = journal::read(p)?;
+    ensure!(w.schema == 1, "unsupported workspace schema");
+    journal::checked_uuid(&w.operation_id)?;
+    journal::checked_uuid(&w.workspace_id)?;
+    ensure!(p == manifest(c, &w), "invalid manifest identity");
+    let op: WorkspaceHandle = journal::read(
+        &store(c)
+            .join("operations")
+            .join(format!("{}.json", w.operation_id)),
+    )?;
+    ensure!(
+        op.schema == 1
+            && op.workspace_id == w.workspace_id
+            && op.path == w.path
+            && op.repo_id == w.repo_id
+            && op.operation_id == w.operation_id,
+        "invalid operation identity"
+    );
+    Ok(op)
 }
 fn lookup(c: &GitContext, p: &Path) -> Result<Option<WorkspaceHandle>> {
     let p = normalized(c, p)?;
@@ -307,6 +418,7 @@ pub fn plan_create(c: &GitContext, request: CreateRequest) -> Result<CreatePlan>
                 &c.cwd,
                 &destination,
                 backend_request.as_deref().unwrap_or("auto"),
+                git_compat::add_operands(&request.args).and_then(|(_, start)| start),
             )?
         } else {
             ensure!(
@@ -337,8 +449,9 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
         plan.backend_request == crate::project::backend_for_request(c, plan.request.level)?,
         "project backend changed since planning"
     );
-    let repo_id = repo_identity(c)?;
     let _guard = exclusive(c, &path)?;
+    let repo_guard = repo_lock(c)?;
+    let repo_id = repo_identity(c)?;
     ensure!(
         !managed(c, &path)?,
         "destination already belongs to a cowtree operation"
@@ -353,6 +466,7 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
         repo_id,
         path,
         git_admin_dir: PathBuf::new(),
+        hook_invocation_cwd: c.cwd.clone(),
         backend: plan.backend,
         lifecycle: String::new(),
         git_readiness: "pending".into(),
@@ -376,7 +490,9 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
             Some("native checkout selected for this destination and checkout recipe".into());
         eprintln!("cowtree: {}", w.degraded_reason.as_deref().unwrap());
     }
-    stage(c, &mut w, "prepared", events)?;
+    stage(c, &mut w, "prepared", &())?;
+    drop(repo_guard);
+    events.transition(&w);
     let status = c
         .command()
         .args(["worktree", "add", "--no-checkout", "--lock", "--reason"])
@@ -459,7 +575,10 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
                     .status()?,
             )?;
         } else {
-            let lower = if w.backend == "overlay" && w.environment_requested {
+            let lower = if let Some(key) = &w.dependency_lower {
+                let layer = environment::pinned_lower(&c.common_dir, key, &w.workspace_id)?;
+                Some((key.clone(), layer))
+            } else if w.backend == "overlay" && w.environment_requested {
                 environment::pin_lower(
                     &c.common_dir,
                     &c.cwd,
@@ -502,6 +621,19 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
         w.source_snapshot = fs::read_to_string(w.git_admin_dir.join("cowtree-source"))
             .ok()
             .map(|s| s.trim_end().to_owned());
+        // Native worktree add completes checkout with reset, which records
+        // the previous (already registered) HEAD before invoking user hooks.
+        success(
+            c.at(&w.path)
+                .args([
+                    "update-ref",
+                    "ORIG_HEAD",
+                    w.head_at_creation
+                        .as_deref()
+                        .context("missing checkout HEAD")?,
+                ])
+                .status()?,
+        )?;
         w.git_readiness = "materialized".into();
         stage(c, w, "git_ready", events)?;
     }
@@ -509,24 +641,28 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
         .head_at_creation
         .clone()
         .context("missing checkout HEAD")?;
+    // Before this field was recorded, the hook looked up its settings from
+    // the registered destination. Preserve that behavior for older intents.
+    let invoking = if empty_path(&w.hook_invocation_cwd) {
+        w.path.clone()
+    } else {
+        w.hook_invocation_cwd.clone()
+    };
+    if invoking != c.cwd {
+        ensure!(
+            invoking.is_absolute()
+                && GitContext::from_runner(c.git.clone(), &invoking, &[])
+                    .is_ok_and(|origin| origin.common_dir == c.common_dir),
+            "CWT_RECOVERY_REQUIRED original checkout for the hook is unavailable at {}",
+            invoking.display()
+        );
+    }
     stage(c, w, "hook_started", events)?;
-    let status = c
-        .at(&w.path)
-        .args([
-            "hook",
-            "run",
-            "--ignore-missing",
-            "post-checkout",
-            "--",
-            &"0".repeat(head.len()),
-            &head,
-            "1",
-        ])
-        .status()?;
-    if !status.success() {
+    let status = worktree::checkout_hook::run(&c.git, &invoking, &w.path, &head)?;
+    if status != 0 {
         w.git_readiness = "hook_failed".into();
         stage(c, w, "hook_failed", events)?;
-        return Err(GitExit(code(status))).with_context(|| {
+        return Err(GitExit(status)).with_context(|| {
             format!(
                 "post-checkout failed; worktree retained at {}",
                 w.path.display()
@@ -591,9 +727,33 @@ fn finish(
 }
 
 pub fn ensure_ready(c: &GitContext, p: &Path, level: ReadyLevel) -> Result<WorkspaceHandle> {
-    let mut w = require(c, p)?;
-    let _guard = exclusive(c, &w.path)?;
-    w = require(c, p)?;
+    let path = normalized(c, p)?;
+    let _guard = exclusive(c, &path)?;
+    let w = require(c, &path)?;
+    ready_locked(c, w, level)
+}
+
+/// Prepare this allocation only while it still owns its path. A delayed
+/// agent replay must not initialize a subsequent workspace at the same path.
+pub fn ensure_allocation_ready(
+    c: &GitContext,
+    expected: &WorkspaceHandle,
+    level: ReadyLevel,
+) -> Result<WorkspaceHandle> {
+    let _guard = exclusive(c, &expected.path)?;
+    let w = require(c, &expected.path)?;
+    ensure!(
+        w.workspace_id == expected.workspace_id && w.generation == expected.generation,
+        "workspace changed since agent allocation"
+    );
+    ready_locked(c, w, level)
+}
+
+fn ready_locked(
+    c: &GitContext,
+    mut w: WorkspaceHandle,
+    level: ReadyLevel,
+) -> Result<WorkspaceHandle> {
     lifecycle::health(c, &w)?;
     finish(c, &mut w, level, &())?;
     Ok(w)
@@ -605,6 +765,12 @@ pub fn status(c: &GitContext, p: Option<&Path>) -> Result<Vec<WorkspaceHandle>> 
         None => workspaces(c)?,
     };
     for w in &mut list {
+        if w.backend == "overlay"
+            && w.lifecycle == "ready"
+            && !worktree::healthy_registered(&c.common_dir, &w.path)?
+        {
+            w.lifecycle = "offline".into();
+        }
         if w.environment_readiness == "ready"
             && (environment::current_key(&c.common_dir, &w.path)
                 .ok()
@@ -625,12 +791,7 @@ pub fn deep_check(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
     }
     output(c.at(&w.path).args(["ls-files", "--stage", "-z"]))?;
     if w.environment_readiness == "ready" {
-        ensure!(
-            environment::outputs_present(&c.common_dir, &w.path)?,
-            "environment outputs missing at {}",
-            w.path.display()
-        );
-        environment::disposable_roots(&c.common_dir, &w.path)?;
+        environment::verify_outputs(&c.common_dir, &w.path)?;
     }
     Ok(())
 }
@@ -642,12 +803,7 @@ pub fn recover_offline_cwd(cwd: &Path) -> Result<bool> {
     let Some(target) = marker else {
         return Ok(false);
     };
-    let index = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|s| PathBuf::from(s).join(".local/state")))
-        .context("missing repository index")?
-        .join("cowtree/repositories");
+    let index = repository_index()?;
     for entry in fs::read_dir(index)? {
         let entry = entry?;
         if entry
@@ -657,7 +813,11 @@ pub fn recover_offline_cwd(cwd: &Path) -> Result<bool> {
         {
             continue;
         }
-        let b = fs::read(entry.path())?;
+        let b = match fs::read(entry.path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         let common = Path::new(OsStr::from_bytes(&b));
         if !common.is_dir() {
             continue;
@@ -681,6 +841,27 @@ pub fn recover_offline_cwd(cwd: &Path) -> Result<bool> {
         "CWT_RECOVERY_REQUIRED unknown offline workspace {}",
         target.display()
     )
+}
+
+pub(crate) fn record_agent(c: &GitContext, created: &WorkspaceHandle, session: &str) -> Result<()> {
+    let _guard = exclusive(c, &created.path)?;
+    let w = require(c, &created.path)?;
+    ensure!(
+        w.workspace_id == created.workspace_id && w.generation == created.generation,
+        "workspace changed since agent allocation"
+    );
+    verify_registration(c, &w)?;
+    let owner = serde_json::json!({"session": session, "workspace_id": w.workspace_id, "generation": w.generation});
+    let path = w.git_admin_dir.join("cowtree-agent");
+    if path.try_exists()? {
+        ensure!(
+            journal::read::<serde_json::Value>(&path)? == owner,
+            "workspace belongs to a different agent allocation"
+        );
+    } else {
+        journal::save(&path, &owner)?;
+    }
+    Ok(())
 }
 
 pub fn mark_ephemeral(c: &GitContext, created: &WorkspaceHandle) -> Result<WorkspaceHandle> {

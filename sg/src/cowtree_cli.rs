@@ -123,7 +123,11 @@ fn indexed_repos(mut visit: impl FnMut(&GitContext) -> Result<Vec<Value>>) -> Re
             {
                 continue;
             }
-            let bytes = fs::read(&p)?;
+            let bytes = match fs::read(&p) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             let repo = Path::new(std::ffi::OsStr::from_bytes(&bytes));
             let result = GitContext::discover(repo).and_then(|c| {
                 ensure!(c.common_dir == repo, "repository index identity changed");
@@ -194,15 +198,58 @@ fn install_service() -> Result<()> {
     Ok(())
 }
 
+fn discover(cwd: &Path) -> Result<GitContext> {
+    match GitContext::discover(cwd) {
+        Err(_)
+            if !crate::git_runner::foreign_environment() && engine::recover_offline_cwd(cwd)? =>
+        {
+            GitContext::discover(cwd)
+        }
+        result => result,
+    }
+}
+
+// A completed record binds future deliveries to a specific workspace. Older
+// releases stored just the UUID used in its directory name. That form is also
+// our durable reservation until Git has assigned the workspace registration.
+fn previous_hook_workspace(
+    c: &GitContext,
+    record: &Path,
+) -> Result<Option<engine::WorkspaceHandle>> {
+    let bytes = match fs::read(record) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let found = if bytes.starts_with(b"{") {
+        let v: Value = serde_json::from_slice(&bytes)?;
+        ensure!(v["schema"] == 1, "unsupported hook allocation record");
+        let id = v["workspace_id"]
+            .as_str()
+            .context("missing hook workspace ID")?;
+        Some(engine::allocation_by_id(c, id)?)
+    } else {
+        let id = std::str::from_utf8(&bytes)?;
+        journal::checked_uuid(id)?;
+        let basename = format!("cowtree-{id}");
+        let mut matches = engine::allocation_history(c)?
+            .into_iter()
+            .filter(|w| w.path.file_name() == Some(basename.as_ref()));
+        let w = matches.next();
+        ensure!(
+            matches.next().is_none(),
+            "CWT_RECOVERY_REQUIRED ambiguous legacy hook allocation"
+        );
+        w
+    };
+    Ok(found.filter(|w| !engine::retired(&w.lifecycle)))
+}
+
 fn hook() -> Result<i32> {
     use sha2::{Digest, Sha256};
     let payload: Value = serde_json::from_reader(std::io::stdin().lock())?;
     let cwd = Path::new(payload["cwd"].as_str().context("missing hook cwd")?);
-    let c = GitContext::discover(cwd)?;
-    ensure!(
-        engine::enabled(&c),
-        "enable cowtree in the hook repository first"
-    );
+    let c = discover(cwd)?;
     // Claude's remove payload only names a path. A UUID in that path prevents a
     // late notification from removing a subsequent allocation for the same name.
     let session = payload["session_id"]
@@ -216,21 +263,20 @@ fn hook() -> Result<i32> {
             let lock = journal::lock(&record.with_extension("lock"))?;
             lock.try_lock()
                 .context("CWT_WORKSPACE_BUSY hook creation")?;
-            let id = if record.try_exists()? {
-                fs::read_to_string(&record)?
+            ensure!(
+                engine::enabled(&c),
+                "enable cowtree in the hook repository first"
+            );
+            let w = if let Some(w) = previous_hook_workspace(&c, &record)? {
+                engine::ensure_allocation_ready(&c, &w, engine::default_level(&c)?)?
             } else {
                 let id = uuid::Uuid::new_v4().to_string();
+                let root = engine::git_path(c.command().args(["rev-parse", "--show-toplevel"]))?;
+                let path = root
+                    .parent()
+                    .context("checkout has no parent directory")?
+                    .join(format!("cowtree-{id}"));
                 journal::write(&record, id.as_bytes())?;
-                id
-            };
-            journal::checked_uuid(&id)?;
-            let parent = cwd
-                .canonicalize()?
-                .parent()
-                .context("hook cwd lacks parent")?
-                .to_owned();
-            let path = parent.join(format!("cowtree-{id}"));
-            if !engine::managed(&c, &path)? {
                 let args = vec![
                     "-b".into(),
                     format!("cowtree/{id}").into(),
@@ -246,17 +292,14 @@ fn hook() -> Result<i32> {
                         },
                     )?,
                     &(),
-                )?;
-            } else {
-                engine::ensure_ready(&c, &path, engine::default_level(&c)?)?;
-            }
-            let w = engine::workspaces(&c)?
-                .into_iter()
-                .find(|w| w.path == path)
-                .context("workspace disappeared")?;
-            let owner = json!({"session":journal::hex(&Sha256::digest(session.as_bytes())),"workspace_id":w.workspace_id,"generation":w.generation});
-            journal::save(&w.git_admin_dir.join("cowtree-agent"), &owner)?;
-            println!("{}", path.to_str().context("agent requires UTF-8 path")?);
+                )?
+            };
+            engine::record_agent(&c, &w, &journal::hex(&Sha256::digest(session.as_bytes())))?;
+            journal::save(
+                &record,
+                &json!({"schema":1, "workspace_id": w.workspace_id}),
+            )?;
+            println!("{}", w.path.to_str().context("agent requires UTF-8 path")?);
         }
         Some("WorktreeRemove") => {
             let p = Path::new(
@@ -317,7 +360,7 @@ fn execute() -> Result<i32> {
         Action::Doctor { deep } => {
             let mut v = git_compat::doctor(&cwd)?;
             if deep {
-                let c = GitContext::discover(&cwd)?;
+                let c = discover(&cwd)?;
                 for w in engine::workspaces(&c)? {
                     engine::deep_check(&c, &w)?;
                 }
@@ -392,19 +435,10 @@ fn execute() -> Result<i32> {
         }
         Action::Hook { .. } => return hook(),
         other => {
-            let c = GitContext::discover(&cwd)?;
+            let c = discover(&cwd)?;
             match other {
                 Action::Enable { preset, copy_local } => {
-                    ensure!(
-                        copy_local.is_empty() || preset.as_deref() == Some("bun-sveltekit"),
-                        "--copy-local requires the bun-sveltekit preset"
-                    );
-                    engine::enable(&c, preset.as_deref())?;
-                    if !copy_local.is_empty() {
-                        let top =
-                            engine::git_path(c.command().args(["rev-parse", "--show-toplevel"]))?;
-                        crate::environment::allow_local(&c.common_dir, &top, &copy_local)?;
-                    }
+                    engine::enable_with_paths(&c, preset.as_deref(), &copy_local)?;
                     json!("enabled")
                 }
                 Action::Disable => {

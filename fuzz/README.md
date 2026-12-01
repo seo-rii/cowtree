@@ -40,3 +40,12 @@ input=fuzz/artifacts/add_path/crash-REPLACE_WITH_HASH
 cargo +nightly fuzz run "$target" "$input"
 cargo +nightly fuzz tmin "$target" "$input"
 ```
+
+## Workspace lifecycle sequences
+
+Run `python3 tests/cowtree_lifecycle_fuzz.py /path/to/cowtree` to exercise
+the Git-checkout backend in disposable repositories. Four deterministic
+seeds mix allocation, path reuse, ignored and tracked edits, native unlock,
+managed locks, repair, launcher calls and ephemeral GC. After each step the
+model checks actual files and Git's worktree registrations. Use
+`--seed NUMBER --steps COUNT` to replay or extend a sequence.

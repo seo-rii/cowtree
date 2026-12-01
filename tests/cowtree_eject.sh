@@ -86,11 +86,59 @@ test ! -e "$admin/simgit-overlay"
 # Make sure Git itself can move the ordinary linked worktree after conversion.
 git worktree move "$wt" "$tmp/normal"
 test "$(cat "$tmp/normal/notes")" = $'untracked\nlast save'
+# A private child namespace keeps the original FUSE connection alive after
+# strict unmount succeeds in this namespace. Capture a relative late save.
+ns="$tmp/ns"
+"$COWTREE" add -b inherited "$ns" >/dev/null
+unshare --mount --propagation private sh -eu -c '
+    cd "$1"
+    touch "$2/ns-open"
+    while test ! -f "$2/ns-save"; do sleep .02; done
+    echo "late edit from inherited mount" > tracked
+' sh "$ns" "$tmp" &
+writer=$!
+for _ in {1..200}; do test ! -e "$tmp/ns-open" || break; sleep .02; done
+test -e "$tmp/ns-open"
+if "$COWTREE" eject "$ns" >"$tmp/ns-out" 2>"$tmp/ns-error"; then
+    echo "eject finalized while another namespace could write" >&2; exit 1
+fi
+grep -q CWT_WORKSPACE_BUSY "$tmp/ns-error"
+touch "$tmp/ns-save"
+wait "$writer"
+writer=
+"$COWTREE" eject "$ns" >/dev/null
+test "$(cat "$ns/tracked")" = 'late edit from inherited mount'
+git worktree move "$ns" "$tmp/plain-after-namespace"
 # Deposit foreign data under the freshly unmounted tree exactly between
 # unmount and off-line validation. No data under the guard may be overwritten.
 race="$tmp/race"
 "$COWTREE" add -b race "$race" >/dev/null
 mkdir "$tmp/wrappers"
+export REAL_COPY
+REAL_COPY=$(command -v cp)
+cat > "$tmp/wrappers/cp" <<'COPY'
+#!/bin/sh
+"$REAL_COPY" "$@" || exit $?
+for dest do :; done
+case "$COPY_CHANGE" in
+    source) echo "late source edit" >> "$RACE_TARGET/tracked" ;;
+    candidate) echo "wrong candidate" >> "$dest/tracked" ;;
+esac
+COPY
+chmod 755 "$tmp/wrappers/cp"
+for change in source candidate; do
+    if COPY_CHANGE="$change" RACE_TARGET="$race" PATH="$tmp/wrappers:$PATH" "$COWTREE" eject "$race" >"$tmp/copy.out" 2>"$tmp/copy.err"; then
+        echo "eject accepted a changed $change" >&2; exit 1
+    fi
+    case "$change" in
+        source) grep -q 'workspace contents changed during eject copy' "$tmp/copy.err" ;;
+        candidate) grep -q 'eject staging copy differs from the verified workspace' "$tmp/copy.err" ;;
+    esac
+    mountpoint -q "$race"
+    test "$(tail -1 "$race/tracked")" = 'late source edit'
+done
+# Restore the fixture's initial bytes for the independent offline-write case below.
+printf 'base\n' > "$race/tracked"
 export REAL_FUSERMOUNT
 REAL_FUSERMOUNT=$(command -v fusermount3)
 cat > "$tmp/wrappers/fusermount3" <<'WRAPPER'

@@ -101,7 +101,11 @@ fn journal_child() {
         CreateRequest {
             args,
             path,
-            level: ReadyLevel::Git,
+            level: if phase == "mount_requested" {
+                ReadyLevel::Environment
+            } else {
+                ReadyLevel::Git
+            },
         },
     )
     .unwrap();
@@ -162,6 +166,87 @@ fn interrupted_checkout_does_not_repeat_registration_or_hooks() {
         );
     }
 }
+/// Run inside a private mount namespace with real FUSE and Bun. Source and
+/// dependency checkout both use independent real Git worktree registrations.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires real Bun and fuse-overlayfs inside a disposable mount namespace"]
+fn interrupted_warm_mount_replays_the_pinned_lower_and_honors_branch_policy() {
+    let root = fixture();
+    let repo = root.0.join("repo");
+    let run = |args: &[&str]| {
+        cli(&root, args)
+            .env("SIMGIT_POPULATE", "overlay")
+            .env("HOME", &root.0)
+            .output()
+            .unwrap()
+    };
+    fs::create_dir_all(repo.join("packages/pkg")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"demo","workspaces":["packages/*"],"dependencies":{"pkg":"workspace:*"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("packages/pkg/package.json"),
+        r#"{"name":"pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    ok(Command::new("bun")
+        .current_dir(&repo)
+        .env("HOME", &root.0)
+        .args(["install", "--lockfile-only"])
+        .output()
+        .unwrap());
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "offline Bun workspace"]);
+    ok(run(&["enable", "--preset", "bun-sveltekit"]));
+    ok(run(&["add", "-b", "warm", "../warm"]));
+    ok(run(&["eject", "../warm"]));
+    let out = Command::new(env::current_exe().unwrap())
+        .current_dir(&repo)
+        .args(["--exact", "journal_child"])
+        .env("COUNTER", root.0.join("count"))
+        .env("HOME", &root.0)
+        .env("XDG_STATE_HOME", root.0.join("state"))
+        .env("XDG_CONFIG_HOME", root.0.join("config"))
+        .env("SIMGIT_POPULATE", "overlay")
+        .env("COWTREE_TEST_KILL_STAGE", "mount_requested")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{out:?}");
+    let before: serde_json::Value =
+        serde_json::from_slice(&ok(run(&["status", "--json"])).stdout).unwrap();
+    let pinned = before[0]["dependency_lower"].as_str().unwrap();
+    // The invoking checkout no longer qualifies for a new pin.
+    fs::write(repo.join("untracked-local"), "user data").unwrap();
+    ok(run(&["repair"]));
+    let after: serde_json::Value =
+        serde_json::from_slice(&ok(run(&["status", "--json"])).stdout).unwrap();
+    assert_eq!(after[0]["lifecycle"], "ready");
+    assert_eq!(after[0]["dependency_lower"], pinned);
+    let wt = root.0.join("wt");
+    assert_eq!(
+        wt.join("node_modules/pkg").canonicalize().unwrap(),
+        wt.join("packages/pkg")
+    );
+    git(
+        &wt,
+        &["-c", "core.hooksPath=/dev/null", "switch", "-c", "docs"],
+    );
+    git(&wt, &["rm", "bun.lock"]);
+    fs::write(
+        wt.join(".cowtree.toml"),
+        "version = 1\n[workspace]\nreadiness = 'git'\n",
+    )
+    .unwrap();
+    git(&wt, &["add", ".cowtree.toml"]);
+    git(&wt, &["commit", "-qm", "source-only policy"]);
+    ok(run(&["run", "../wt", "--", "true"]));
+    ok(run(&["eject", "../wt"]));
+}
+
 #[test]
 fn retained_work_and_kernel_lease_survive_cleanup_attempts() {
     let root = fixture();
@@ -260,15 +345,36 @@ fn claude_hook_replays_one_allocation_and_protects_another_session() {
     let cwd = root.0.join("repo");
     let create = serde_json::json!({"hook_event_name":"WorktreeCreate","session_id":"s1","cwd":cwd,"name":"feature"});
     let path = String::from_utf8(ok(event(create.clone())).stdout).unwrap();
-    assert_eq!(path.as_bytes(), ok(event(create)).stdout);
+    let mut from_subdir = create.clone();
+    let nested = cwd.join("src/nested");
+    fs::create_dir_all(&nested).unwrap();
+    from_subdir["cwd"] = serde_json::json!(nested);
+    assert_eq!(path.as_bytes(), ok(event(from_subdir.clone())).stdout);
     let path = path.trim_end();
     let mut remove = serde_json::json!({"hook_event_name":"WorktreeRemove","session_id":"s2","cwd":cwd,"worktree_path":path});
     assert!(!event(remove.clone()).status.success());
     assert!(Path::new(path).join("tracked").is_file());
     remove["session_id"] = "s1".into();
+    ok(cli(&root, &["disable"]).output().unwrap());
+    assert!(!event(create.clone()).status.success());
     ok(event(remove.clone()));
-    ok(event(remove));
+    ok(event(remove.clone()));
     assert!(!Path::new(path).exists());
+    ok(cli(&root, &["enable"]).output().unwrap());
+    let second = String::from_utf8(ok(event(from_subdir)).stdout).unwrap();
+    let second = Path::new(second.trim_end());
+    assert_eq!(second.parent(), Some(root.0.as_path()));
+    assert_ne!(second, Path::new(path));
+    assert_eq!(
+        Path::new(
+            String::from_utf8(ok(event(create)).stdout)
+                .unwrap()
+                .trim_end()
+        ),
+        second
+    );
+    ok(event(remove));
+    assert!(second.join("tracked").is_file());
 }
 
 fn report(root: &Temp, args: &[&str]) -> serde_json::Value {
@@ -378,6 +484,7 @@ fn detached_tip_can_be_retired_after_a_ref_is_created_for_it() {
     assert!(git(&wt, &["for-each-ref", "--contains=HEAD"])
         .stdout
         .is_empty());
+    git(&wt, &["update-ref", "refs/worktree/keep", "HEAD"]);
     refused(&root, &["remove", "../wt"], "detached HEAD");
     let gc = report(&root, &["gc"]);
     assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
@@ -458,6 +565,124 @@ fn manager_cannot_retire_a_worktree_after_native_git_replaces_its_lock() {
         git(&root.0.join("wt"), &["branch", "--show-current"]).stdout,
         b"feature\n"
     );
+}
+
+#[test]
+fn native_unlock_is_reconciled_without_overwriting_foreign_locks() {
+    let root = fixture();
+    let w = report(&root, &["add", "-b", "work", "../wt"]);
+    let repo = root.0.join("repo");
+    let lock = path_in(&w, "git_admin_dir").join("locked");
+    let initial = fs::read(&lock).unwrap();
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    report(&root, &["repair"]);
+    assert_eq!(fs::read(&lock).unwrap(), initial);
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    let shim = root.0.join("shim");
+    ok(cli(&root, &["setup", "--shim-dir", shim.to_str().unwrap()])
+        .output()
+        .unwrap());
+    ok(Command::new(shim.join("git"))
+        .current_dir(&repo)
+        .env("XDG_CONFIG_HOME", root.0.join("config"))
+        .env("XDG_STATE_HOME", root.0.join("state"))
+        .args(["worktree", "lock", "--reason", "on leave", "../wt"])
+        .output()
+        .unwrap());
+    assert_eq!(fs::read(&lock).unwrap(), initial);
+    let attempted = Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "remove", "../wt"])
+        .output()
+        .unwrap();
+    assert!(!attempted.status.success());
+    assert!(root.0.join("wt/tracked").exists());
+}
+
+#[test]
+fn gc_preserves_hidden_index_edits_and_an_active_index_lock() {
+    let root = fixture();
+    let w = report(&root, &["add", "--ephemeral", "-b", "work", "../wt"]);
+    let wt = root.0.join("wt");
+    for (set, clear) in [
+        ("--assume-unchanged", "--no-assume-unchanged"),
+        ("--skip-worktree", "--no-skip-worktree"),
+    ] {
+        git(&wt, &["update-index", set, "tracked"]);
+        fs::write(wt.join("tracked"), b"edited").unwrap();
+        assert!(git(&wt, &["status", "--porcelain"]).stdout.is_empty());
+        assert_eq!(
+            report(&root, &["gc"])["kept"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        assert_eq!(fs::read(wt.join("tracked")).unwrap(), b"edited");
+        git(&wt, &["update-index", clear, "tracked"]);
+        git(
+            &wt,
+            &["-c", "core.hooksPath=/dev/null", "restore", "tracked"],
+        );
+    }
+    git(&wt, &["update-index", "--assume-unchanged", "tracked"]);
+    for name in ["index.lock", "next-index-12345.lock"] {
+        let lock = path_in(&w, "git_admin_dir").join(name);
+        fs::write(&lock, b"git in progress").unwrap();
+        assert_eq!(
+            report(&root, &["gc"])["kept"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        assert_eq!(fs::read(&lock).unwrap(), b"git in progress");
+        fs::remove_file(lock).unwrap();
+    }
+    assert_eq!(
+        report(&root, &["gc"])["retired"][0]["workspace_id"],
+        w["workspace_id"]
+    );
+}
+
+#[test]
+fn amending_in_a_native_git_editor_keeps_its_workspace() {
+    let root = fixture();
+    let w = report(
+        &root,
+        &["add", "--ephemeral", "-b", "edit-message", "../wt"],
+    );
+    let wt = root.0.join("wt");
+    let editor = root.0.join("editor");
+    fs::write(
+        &editor,
+        r#"#!/bin/sh
+set -eu
+touch "$BARRIER/opened"
+i=0
+while ! test -f "$BARRIER/continue"; do
+    test "$i" -lt 500 || exit 2
+    i=$((i+1))
+    sleep .02
+done
+echo amended > "$1"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut commit = Command::new("git")
+        .current_dir(&wt)
+        .env("BARRIER", &root.0)
+        .env("GIT_EDITOR", &editor)
+        .args(["commit", "-a", "--amend", "-q"])
+        .spawn()
+        .unwrap();
+    for _ in 0..250 {
+        if root.0.join("opened").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(root.0.join("opened").is_file());
+    let kept = report(&root, &["gc"]);
+    fs::write(root.0.join("continue"), "").unwrap();
+    assert!(commit.wait().unwrap().success());
+    assert_eq!(kept["kept"][0]["workspace_id"], w["workspace_id"]);
+    assert_eq!(git(&wt, &["log", "-1", "--format=%s"]).stdout, b"amended\n");
 }
 
 #[test]
@@ -558,9 +783,19 @@ fn launcher_exit_codes_release_its_lease_for_removal() {
         (vec!["./missing-program"], 127),
         (vec!["./private-script"], 126),
         (vec!["sh", "-c", "kill -TERM $$"], 128 + libc::SIGTERM),
-        (vec!["sh", "-c", "printf '%s' \"$COWTREE_WORKSPACE_ID\" > ../actual-id; pwd > ../actual-cwd; exit 42"], 42),
+        (
+            vec![
+                "sh",
+                "-c",
+                "printf '%s' \"$COWTREE_WORKSPACE_ID\" > ../actual-id; pwd > ../actual-cwd; exit 42",
+            ],
+            42,
+        ),
     ] {
-        let out = cli(&root, &["run", "../wt", "--"]).args(command).output().unwrap();
+        let out = cli(&root, &["run", "../wt", "--"])
+            .args(command)
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(expected), "{out:?}");
     }
     assert_eq!(
@@ -780,4 +1015,159 @@ exec git "$@"
         &root.0.join("repo"),
         &["show-ref", "--verify", "refs/heads/feature"],
     );
+}
+
+#[test]
+fn clean_disabled_repositories_leave_the_user_index_after_the_last_retirement() {
+    for disable_first in [true, false] {
+        let root = fixture();
+        let repo = root.0.join("repo");
+        ok(cli(&root, &["enable"]).output().unwrap());
+        let id = serde_json::from_slice::<serde_json::Value>(
+            &fs::read(repo.join(".git/cowtree/repo.json")).unwrap(),
+        )
+        .unwrap()["repo_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let index = root.0.join("state/cowtree/repositories").join(id);
+        ok(cli(&root, &["add", "--detach", "../wt"]).output().unwrap());
+        if disable_first {
+            ok(cli(&root, &["disable"]).output().unwrap());
+            assert!(index.exists());
+        }
+        ok(cli(&root, &["remove", "../wt"]).output().unwrap());
+        if !disable_first {
+            assert!(index.exists());
+            ok(cli(&root, &["disable"]).output().unwrap());
+        }
+        assert!(!index.exists());
+        let archived = root.0.join("archived");
+        fs::rename(repo, &archived).unwrap();
+        fs::create_dir(root.0.join("repo")).unwrap();
+        ok(cli(&root, &["repair", "--all"]).output().unwrap());
+        ok(cli(&root, &["uninstall"]).output().unwrap());
+    }
+}
+
+#[test]
+fn moving_an_enabled_repository_checks_the_uuid_of_the_old_paths_occupant() {
+    for replacement_managed in [false, true] {
+        let root = fixture();
+        ok(cli(&root, &["enable"]).output().unwrap());
+        let repo = root.0.join("repo");
+        let moved = root.0.join("moved");
+        fs::rename(&repo, &moved).unwrap();
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        if replacement_managed {
+            ok(cli(&root, &["enable"]).output().unwrap());
+        }
+        ok(cli(&root, &["enable"])
+            .current_dir(&moved)
+            .output()
+            .unwrap());
+        ok(cli(&root, &["add", "--detach", "../wt"])
+            .current_dir(&moved)
+            .output()
+            .unwrap());
+        ok(cli(&root, &["repair", "--all"]).output().unwrap());
+        fs::create_dir_all(repo.join(".git/cowtree")).unwrap();
+        fs::copy(
+            moved.join(".git/cowtree/repo.json"),
+            repo.join(".git/cowtree/repo.json"),
+        )
+        .unwrap();
+        refused(&root, &["enable"], "UUID collision");
+    }
+}
+
+#[test]
+fn shim_status_opens_only_the_current_workspaces_records() {
+    let root = fixture();
+    ok(cli(&root, &["enable"]).output().unwrap());
+    let shimdir = root.0.join("shim");
+    ok(
+        cli(&root, &["setup", "--shim-dir", shimdir.to_str().unwrap()])
+            .output()
+            .unwrap(),
+    );
+    ok(cli(&root, &["add", "--detach", "../retired"])
+        .output()
+        .unwrap());
+    let removed = report(&root, &["remove", "../retired"]);
+    ok(cli(&root, &["add", "--detach", "../live"])
+        .output()
+        .unwrap());
+    let repo = root.0.join("repo");
+    let retired_manifest = repo.join(".git/cowtree/workspaces").join(format!(
+        "{}.json",
+        removed["workspace_id"].as_str().unwrap()
+    ));
+    fs::write(retired_manifest, b"intentionally unreadable retired record").unwrap();
+    let admin = PathBuf::from(
+        String::from_utf8(git(&root.0.join("live"), &["rev-parse", "--absolute-git-dir"]).stdout)
+            .unwrap()
+            .trim_end(),
+    );
+    for (i, cwd) in [repo, root.0.join("live"), admin].into_iter().enumerate() {
+        let trace = root.0.join(format!("trace-{i}"));
+        ok(Command::new(shimdir.join("git"))
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(cwd)
+            .env("GIT_TRACE2_EVENT", &trace)
+            .env("XDG_CONFIG_HOME", root.0.join("config"))
+            .env("XDG_STATE_HOME", root.0.join("state"))
+            .output()
+            .unwrap());
+        let starts = fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["event"] == "start"
+            })
+            .count();
+        assert_eq!(starts, 2, "one discovery plus the original Git command");
+    }
+    assert!(!cli(&root, &["repair"]).output().unwrap().status.success());
+}
+
+#[test]
+fn plain_enable_uses_git_readiness_with_a_previous_personal_grant() {
+    let root = fixture();
+    let marker = root.0.join("repo/.git/cowtree/enabled");
+    ok(cli(&root, &["enable"]).output().unwrap());
+    fs::write(marker.with_file_name("bun-policy.json"), b"{}").unwrap();
+    // Before the marker encoded the selected preset a local grant implied environment.
+    fs::write(&marker, b"1\n").unwrap();
+    ok(cli(&root, &["disable"]).output().unwrap());
+    ok(cli(&root, &["enable"]).output().unwrap());
+    let added = report(&root, &["add", "--detach", "../plain"]);
+    assert_eq!(added["environment_requested"], false);
+    assert!(marker.with_file_name("bun-policy.json").is_file());
+}
+
+#[test]
+fn delayed_readiness_cannot_prepare_a_replacement_at_the_same_path() {
+    let root = fixture();
+    let old: WorkspaceHandle =
+        serde_json::from_value(report(&root, &["add", "-b", "old", "../reuse"])).unwrap();
+    ok(cli(&root, &["remove", "../reuse"]).output().unwrap());
+    let current = report(&root, &["add", "-b", "new", "../reuse"]);
+    let c = GitContext::discover(&root.0.join("repo")).unwrap();
+    let error = engine::ensure_allocation_ready(&c, &old, ReadyLevel::Environment).unwrap_err();
+    assert!(
+        error.to_string().contains("changed since agent allocation"),
+        "{error:#}"
+    );
+    assert_eq!(report(&root, &["status", "../reuse"])[0], current);
+}
+
+#[test]
+fn repository_discovery_preserves_newlines_in_git_directory_paths() {
+    let root = fixture();
+    let moved = root.0.join("repo\nwith newline");
+    fs::rename(root.0.join("repo"), &moved).unwrap();
+    let c = GitContext::discover(&moved).unwrap();
+    assert_eq!(c.common_dir, moved.join(".git").canonicalize().unwrap());
 }

@@ -121,6 +121,20 @@ fn checked_bytes(value: &serde_json::Value) -> Result<OsString> {
     Ok(OsString::from_vec(bytes))
 }
 
+// Git's GIT_CONFIG_PARAMETERS encoding quotes the key and value separately.
+// A key followed by an unquoted equals denotes an implicit Boolean.
+fn quote_config_parameter(out: &mut Vec<u8>, value: &[u8]) {
+    out.push(b'\'');
+    for &byte in value {
+        if matches!(byte, b'\'' | b'!') {
+            out.extend_from_slice(&[b'\'', b'\\', byte, b'\'']);
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<GitRunner>> = const { RefCell::new(None) };
 }
@@ -173,6 +187,71 @@ impl GitRunner {
         let mut cmd = Command::new(&self.path);
         cmd.current_dir(cwd).args(&self.config);
         cmd
+    }
+
+    /// Carry -c / --config-env into a non-Git hook exactly as command-scope
+    /// Git configuration, while leaving the hook free to discover another repo.
+    pub(crate) fn hook_environment(&self, child: &mut Command) -> Result<()> {
+        if self.config.is_empty() {
+            return Ok(());
+        }
+        let mut parameters = env::var_os("GIT_CONFIG_PARAMETERS")
+            .unwrap_or_default()
+            .into_vec();
+        let mut options = self.config.iter();
+        while let Some(flag) = options.next() {
+            let (pair, indirect) = match flag.as_bytes() {
+                b"-c" => (
+                    options.next().context("missing Git config")?.as_bytes(),
+                    false,
+                ),
+                b"--config-env" => (
+                    options
+                        .next()
+                        .context("missing config environment")?
+                        .as_bytes(),
+                    true,
+                ),
+                other => (
+                    other
+                        .strip_prefix(b"--config-env=")
+                        .context("unknown Git config option")?,
+                    true,
+                ),
+            };
+            // Git splits -c at its first equals. --config-env uses the last
+            // equals so the configuration subsection can itself contain '='.
+            let (key, value) = if indirect {
+                let pos = pair
+                    .iter()
+                    .rposition(|&b| b == b'=')
+                    .context("missing Git config environment name")?;
+                (
+                    &pair[..pos],
+                    Some(
+                        env::var_os(OsStr::from_bytes(&pair[pos + 1..]))
+                            .context("missing Git configuration environment variable")?,
+                    ),
+                )
+            } else if let Some(pos) = pair.iter().position(|&b| b == b'=') {
+                (
+                    &pair[..pos],
+                    Some(OsString::from_vec(pair[pos + 1..].to_owned())),
+                )
+            } else {
+                (pair, None)
+            };
+            if !parameters.is_empty() {
+                parameters.push(b' ');
+            }
+            quote_config_parameter(&mut parameters, key);
+            parameters.push(b'=');
+            if let Some(value) = value {
+                quote_config_parameter(&mut parameters, value.as_bytes());
+            }
+        }
+        child.env("GIT_CONFIG_PARAMETERS", OsString::from_vec(parameters));
+        Ok(())
     }
 
     pub(crate) fn configured(mut self, config: Vec<OsString>) -> Self {
@@ -284,24 +363,54 @@ impl GitContext {
     }
 
     pub(crate) fn from_runner(git: GitRunner, cwd: &Path, selection: &[OsString]) -> Result<Self> {
+        Self::discover_dirs(git, cwd, selection).map(|(c, _)| c)
+    }
+
+    pub(crate) fn discover_dirs(
+        git: GitRunner,
+        cwd: &Path,
+        selection: &[OsString],
+    ) -> Result<(Self, PathBuf)> {
         let cwd = cwd.canonicalize()?;
-        let out = git
-            .command(&cwd)
-            .args(selection)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr).trim_end()
-        );
-        let bytes = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
-        let common_dir = Path::new(OsStr::from_bytes(bytes)).canonicalize()?;
-        Ok(Self {
-            cwd,
-            common_dir,
-            git,
-        })
+        let query = |fields: &[&str]| -> Result<Vec<u8>> {
+            let out = git
+                .command(&cwd)
+                .args(selection)
+                .args(["rev-parse", "--path-format=absolute"])
+                .args(fields)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            );
+            let mut bytes = out.stdout;
+            ensure!(bytes.pop() == Some(b'\n'), "invalid Git directory output");
+            Ok(bytes)
+        };
+        // Git 2.39 has no NUL-delimited rev-parse output. Read both paths in
+        // one process in the common case. Separate queries preserve literal
+        // newlines in either directory name.
+        let pair = query(&["--git-common-dir", "--absolute-git-dir"])?;
+        let fields: Vec<_> = pair.split(|&b| b == b'\n').collect();
+        let (common, admin) = match fields.as_slice() {
+            [common, admin] => (
+                PathBuf::from(OsStr::from_bytes(common)),
+                PathBuf::from(OsStr::from_bytes(admin)),
+            ),
+            _ => (
+                PathBuf::from(OsString::from_vec(query(&["--git-common-dir"])?)),
+                PathBuf::from(OsString::from_vec(query(&["--absolute-git-dir"])?)),
+            ),
+        };
+        Ok((
+            Self {
+                cwd,
+                common_dir: common.canonicalize()?,
+                git,
+            },
+            admin,
+        ))
     }
 
     pub fn has_overrides(&self) -> bool {

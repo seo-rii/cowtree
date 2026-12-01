@@ -132,11 +132,28 @@ refused 'missing or unexpected source snapshot' remove "$wt"
 [[ ! -e $lower && ! -e "$wt/launched" && -z $(mount_ids) ]]
 cmp "$wt/.git" "$root/guard"
 mv "$root/saved-source" "$lower"
-"$COWTREE" repair >/dev/null
+"$COWTREE" --json status "$wt" | python3 -c 'import json,sys; assert json.load(sys.stdin)[0]["lifecycle"] == "offline"'
+(cd "$wt"; "$COWTREE" repair >/dev/null)
+fusermount3 -u "$wt"
+(cd "$wt"; "$COWTREE" run . -- git rev-parse --verify HEAD >/dev/null)
 restored_id=$(mount_ids)
 [[ $restored_id =~ ^[0-9]+$ ]] || fail 'repair did not restore the overlay'
 verify_original
 "$COWTREE" repair >/dev/null
 [[ $(mount_ids) == "$restored_id" ]]
 verify_original
+# A busy strict unmount leaves a usable workspace for an ordinary retry.
+busy="$root/busy"
+"$COWTREE" add -b busy "$busy" >/dev/null
+sh -eu -c 'cd "$1"; touch "$2/open"; while test ! -e "$2/close"; do sleep .02; done' sh "$busy" "$root" &
+holder=$!
+for _ in {1..200}; do test ! -f "$root/open" || break; sleep .02; done
+test -f "$root/open"
+refused 'could not unmount' remove "$busy"
+touch "$root/close"
+wait "$holder"
+"$COWTREE" repair >/dev/null
+"$COWTREE" run "$busy" -- test -f tracked
+"$COWTREE" remove "$busy" >/dev/null
+test ! -e "$busy"
 echo 'PASS: stacked mounts, overlapping mount namespaces and absent source lower preserve the Git index and user data'

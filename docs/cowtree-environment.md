@@ -15,16 +15,23 @@ cowtree run ../search -- bun run dev
 Its parent directories must exist in both checkouts. Destination files retain
 their own edits on subsequent prepares. Copied local files have mode 0600 and
 remain protected on removal. The copy allowlist lives under the common Git
-directory and applies to this clone.
+directory and applies to this clone. Changing the allowlist invalidates ready
+environments so the next prepare can copy newly granted files. A failed grant
+does not enable a previously disabled repository.
 
 ## Readiness
 
 The adapter installs with `bun install --frozen-lockfile --backend copyfile`.
 It runs the installed `@sveltejs/kit` executable with `sync` in each package
 that depends on Kit, and verifies its generated tsconfig. Bundle outputs,
-route types and local configuration stay in the destination. Source changes
-in the checked-out revision and default `src/routes` layout enter the
-readiness key. A missing recorded output triggers preparation again.
+route types and local configuration stay in the destination. The adapter
+records the generated tsconfig at the configured Kit output path. Referencing
+it from a package tsconfig or jsconfig resolves ambiguity if several old
+generated directories coexist. Custom output directories remain user data on
+removal. Source changes in the checked-out revision, default `src/routes` and
+`src/params` enter the readiness key. Missing installed direct packages or
+recorded outputs trigger preparation again. `doctor --deep` also reports
+content changes to outputs recorded as manager-owned.
 
 Enable prints project lifecycle commands. Changing the relevant lifecycle
 scripts, Kit command, trusted dependency policy, project configuration or Bun
@@ -35,7 +42,7 @@ A failed prepare retains the checkout. Fix the reported failure, then use
 `cowtree prepare PATH`.
 
 Inside `cowtree run`, a scoped Bun executable supplies copyfile and a private
-worktree cache to install, add, update and remove, including their short forms.
+worktree cache to install, ci, add, update and remove, including their short forms.
 Other Bun commands execute the configured binary directly. An explicit path
 to Bun, such as `/opt/bun/bin/bun`, uses that executable's own policy.
 Workspace isolation covers managed installations. Intentional external
@@ -46,7 +53,9 @@ meaning.
 
 A SHA-256 key binds a per-repository store to the adapter version, Bun runtime,
 Node version and ABI, operating system, architecture, libc, lock bytes,
-workspace layout and manifests, and install profile. Cold builds stage only
+workspace layout and manifests, bytes of declared patch files, and install profile.
+The adapter accepts Bun JSONC workspace manifests. Unrelated fixture manifests
+outside the declared workspaces do not participate in the installation key. Cold builds stage only
 declared package inputs, perform a frozen install with lifecycle scripts
 disabled, then inspect native modules, install scripts and symlinks before
 publishing dependency directories. The esbuild transform and Rollup parser
@@ -57,7 +66,11 @@ external link dependencies require a separate adapter. Text Bun locks support
 workspace layouts. Binary Bun locks support a private root-package install.
 
 A per-key OS lock serializes builders. Two per-user installation slots bound
-concurrent Bun installs across repositories. Publication flushes files,
+concurrent Bun installs across repositories. Installer processes inherit the
+permit and workspace preparation lock. An interrupted launcher leaves the
+workspace busy while its installer continues running. GC reclaims marked
+staging directories after the builder and its installer have exited. Older
+unmarked staging trees remain available for inspection. Publication flushes files,
 directories and the seal before rename. The seal includes content digests
 and an inode/ctime signature for fast detection of changed files in the
 private store. Fresh copies create independent inodes. The workspace receipt
@@ -78,7 +91,8 @@ the original mounted lower pinned until the mount is retired.
 ```sh
 cargo test --locked --test cowtree_env -- --ignored
 cargo build --locked --release --bin cowtree
-python3 tests/cowtree_env_sveltekit.py /absolute/path/to/cowtree
+python3 tests/cowtree_bun_regressions.py /absolute/path/to/cowtree
+python3 tests/cowtree_env_sveltekit.py /absolute/path/to/cowtree --custom-out-dir
 ```
 
 The Rust fixture launches twenty real Bun preparations using one frozen
@@ -86,7 +100,7 @@ workspace dependency graph. It checks the single publication, relative links,
 isolation, scoped Bun executable, changed-script refusal, seal tampering and
 local-file preservation.
 
-The Python fixture needs Git, Bun, Node, the npm registry and Playwright with
+The SvelteKit Python fixture needs Git, Bun, Node, the npm registry and Playwright with
 Chromium. It creates a temporary home and Git repository. Its pinned SvelteKit
 project has a single route. It resolves a fresh transitive lockfile once,
 then uses those exact bytes for all three worktrees in that run. It times native checkout with frozen Bun install,

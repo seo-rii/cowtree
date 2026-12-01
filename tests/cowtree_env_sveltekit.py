@@ -13,14 +13,15 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import urlopen
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as BrowserError, sync_playwright
 
 
-def exercise(binary, root):
+def exercise(binary, root, custom_out_dir=False):
     project = root / "project"
     project.mkdir()
     home = root / "home"
@@ -53,6 +54,12 @@ def exercise(binary, root):
         "src/app.html": "<html lang='en'><head>%sveltekit.head%</head><body><div>%sveltekit.body%</div></body></html>",
         "src/routes/+page.svelte": "<script>import {onMount} from 'svelte'; onMount(() => document.body.dataset.mounted='yes');</script><h1>first version</h1>",
     }
+    if custom_out_dir:
+        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit"}};'
+        files["tsconfig.json"] = files["tsconfig.json"].replace(".svelte-kit", "custom-kit")
+        files[".gitignore"] += "custom-kit\n"
+        files["src/params/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
+        files["src/routes/[n=count]/+page.svelte"] = "<p>Number</p>"
     for rel, value in files.items():
         path = project / rel
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -88,6 +95,22 @@ def exercise(binary, root):
 
         check_dev(target, env, observations[-1], start, files["src/routes/+page.svelte"])
     assert (root / "cold/src/routes/+page.svelte").read_text() == files["src/routes/+page.svelte"]
+    if custom_out_dir:
+        target = root / "warm"
+        generated = target / "custom-kit/tsconfig.json"
+        assert generated.is_file()
+        generated.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        run(binary, "prepare", target)
+        assert generated.is_file()
+        matcher = target / "src/params/count.ts"
+        matcher.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        failed = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert failed.returncode and b"CWT_ENVIRONMENT_FAILED" in failed.stderr
+        matcher.write_text(files["src/params/count.ts"])
+        run(binary, "prepare", target)
+        run("bun", "run", "check", cwd=target)
     return observations
 
 
@@ -97,6 +120,13 @@ def check_dev(target, env, row, creation_started, original_page):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
+    if sys.platform.startswith("linux"):
+        # Adopt children of the Bun launcher so shutdown can wait for Vite and
+        # esbuild to finish writing their caches before the fixture ejects.
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            raise OSError(ctypes.get_errno(), "set child subreaper")
     start = time.monotonic()
     server = subprocess.Popen(["bun", "run", "dev", "--host", "127.0.0.1", "--port", str(port),
                                "--strictPort"], cwd=warm, env=env, start_new_session=True,
@@ -120,9 +150,21 @@ def check_dev(target, env, row, creation_started, original_page):
             page = browser.new_page()
             page.on("pageerror", lambda error: print("Browser error:", error, flush=True))
             page.on("console", lambda message: print("Browser:", message.text, flush=True) if message.type=="error" else None)
-            page.goto(url)
-            page.wait_for_selector("h1:text('first version')")
-            page.wait_for_selector("body[data-mounted=yes]")
+            network_changes = []
+            page.on("requestfailed", lambda request: network_changes.append(request.url)
+                    if request.failure == "net::ERR_NETWORK_CHANGED" and request.url.startswith(url + "/") else None)
+            for attempt in range(2):
+                network_changes.clear()
+                try:
+                    page.goto(url)
+                    page.wait_for_selector("h1:text('first version')")
+                    page.wait_for_selector("body[data-mounted=yes]")
+                    break
+                except BrowserError:
+                    if attempt or not network_changes:
+                        raise
+                    print("Retrying initial hydration after Chromium ERR_NETWORK_CHANGED", file=sys.stderr)
+
             page.evaluate("window.hmrStayedOnPage = true")
             start = time.monotonic()
             (warm / "src/routes/+page.svelte").write_text(original_page.replace("first version","updated version"))
@@ -134,22 +176,46 @@ def check_dev(target, env, row, creation_started, original_page):
         if server.poll() is None:
             os.killpg(server.pid, signal.SIGTERM)
         server.wait(timeout=10)
+        if sys.platform.startswith("linux"):
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    child, _ = os.waitpid(-server.pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if child == 0:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("development server descendants are still running")
+                    time.sleep(.05)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--custom-out-dir", action="store_true")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="cowtree-kit-"))
     binary = str(args.binary.resolve())
     try:
-        print(json.dumps(exercise(binary, root), indent=2))
+        print(json.dumps(exercise(binary, root, args.custom_out_dir), indent=2))
     finally:
         for name in ("cold", "warm"):
             path = root / name
             if os.path.ismount(path):
-                subprocess.run([binary, "eject", path], check=True, cwd=root / "project",
-                               env={"PATH": os.environ["PATH"], "HOME": str(root / "home")})
+                command = [binary, "eject", path]
+                options = {"cwd": root / "project",
+                           "env": {"PATH": os.environ["PATH"], "HOME": str(root / "home")}}
+                result = subprocess.run(command, stderr=subprocess.PIPE, **options)
+                sys.stderr.buffer.write(result.stderr)
+                retryable = (b"workspace contents changed during eject copy",
+                             b"overlay upper changed during eject copy",
+                             b"Git index changed during eject copy")
+                if (result.returncode and b"CWT_WORKSPACE_BUSY" in result.stderr
+                        and any(reason in result.stderr for reason in retryable)):
+                    print("Retrying eject after its source changed", file=sys.stderr)
+                    subprocess.run(command, check=True, **options)
+                else:
+                    result.check_returncode()
         if (root / "project/.git/cowtree").exists() and any(os.path.ismount(root / n) for n in ("cold", "warm")):
             raise RuntimeError(f"preserving mounted fixture {root}")
         shutil.rmtree(root)

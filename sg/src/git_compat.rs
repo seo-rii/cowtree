@@ -14,6 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn add_path(argv: &[OsString]) -> Option<PathBuf> {
+    add_operands(argv).map(|(path, _)| PathBuf::from(path))
+}
+
+/// Git decides implicit branches. An explicit start point, or HEAD for a
+/// detached/new-branch request, can be checked before registering the path.
+pub(crate) fn add_operands(argv: &[OsString]) -> Option<(&OsStr, Option<&OsStr>)> {
+    let mut head_default = false;
     let mut positional = Vec::new();
     let mut options = true;
     let mut args = argv.iter();
@@ -22,8 +29,9 @@ pub fn add_path(argv: &[OsString]) -> Option<PathBuf> {
             b"--" if options => options = false,
             b"-b" if options => {
                 args.next()?;
+                head_default = true;
             }
-            b"--detach" | b"-d" if options => {}
+            b"--detach" | b"-d" if options => head_default = true,
             value if options && value.starts_with(b"-") => return None,
             _ => positional.push(arg),
         }
@@ -31,7 +39,11 @@ pub fn add_path(argv: &[OsString]) -> Option<PathBuf> {
     if !(1..=2).contains(&positional.len()) || positional[0].is_empty() {
         return None;
     }
-    Some(PathBuf::from(positional[0]))
+    let start = positional
+        .get(1)
+        .map(|s| s.as_os_str())
+        .or_else(|| head_default.then(|| OsStr::new("HEAD")));
+    Some((positional[0], start))
 }
 
 struct Invocation {
@@ -233,6 +245,46 @@ fn mutating_target(
     Ok(None)
 }
 
+/// Reconcile only known, mutating requests. Git owns help, previews and
+/// validation of unsupported arguments, all of which may be called offline.
+fn mutating_prune(args: &[OsString]) -> bool {
+    let mut dry_run = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" {
+            return !dry_run && iter.next().is_none();
+        }
+        if let Some(long) = bytes.strip_prefix(b"--") {
+            if b"dry-run".starts_with(long) {
+                dry_run = true;
+            } else if long.starts_with(b"no-d") && b"no-dry-run".starts_with(long) {
+                dry_run = false;
+            } else if b"verbose".starts_with(long)
+                || (long.starts_with(b"no-v") && b"no-verbose".starts_with(long))
+            {
+                continue;
+            } else {
+                let name = long.split(|&byte| byte == b'=').next().unwrap_or_default();
+                if name.is_empty() || !b"expire".starts_with(name) {
+                    return false;
+                }
+                if name == long && iter.next().is_none() {
+                    return false;
+                }
+            }
+        } else if let Some(short) = bytes.strip_prefix(b"-") {
+            if short.is_empty() || !short.iter().all(|b| matches!(b, b'n' | b'v')) {
+                return false;
+            }
+            dry_run |= short.contains(&b'n');
+        } else {
+            return false;
+        }
+    }
+    !dry_run
+}
+
 pub fn dispatch(args: &[OsString]) -> Result<i32> {
     let git = GitRunner::locate()?;
     let cwd = env::current_dir()?;
@@ -244,6 +296,13 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
     let Some(subcommand) = args.get(call.command) else {
         return pass();
     };
+    if subcommand == "worktree"
+        && args[call.command + 1..]
+            .split_first()
+            .is_some_and(|(verb, rest)| verb == "prune" && !mutating_prune(rest))
+    {
+        return pass();
+    }
     let mutation = args[call.command..].windows(2).any(|pair| {
         pair[0] == "worktree"
             && matches!(
@@ -255,8 +314,8 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
         bail!("cannot identify the worktree selected by these Git global options; rerun the worktree operation with -C");
     }
     let runner = git.clone().configured(call.config);
-    let discover = || GitContext::from_runner(runner.clone(), &call.cwd, &call.selectors);
-    let ctx = match discover() {
+    let discover = || GitContext::discover_dirs(runner.clone(), &call.cwd, &call.selectors);
+    let (ctx, admin) = match discover() {
         Ok(ctx) => ctx,
         Err(_) if call.supported && engine::recover_offline_cwd(&call.cwd)? => discover()?,
         Err(_) if !call.supported && mutation => bail!(
@@ -272,7 +331,7 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
     ctx.git.scoped(|| {
         if subcommand != "worktree" {
             if call.supported {
-                engine::recover_entry(&ctx)?;
+                engine::recover_entry_at(&ctx, &admin)?;
             }
             return pass();
         }

@@ -17,7 +17,6 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use uuid::Uuid;
 
 pub fn add(mut args: WorktreeAdd, json: bool) -> Result<()> {
@@ -142,7 +141,13 @@ pub(super) fn create_worktree(
     }
 
     let target_parent = target.parent().context("worktree path has no parent")?;
-    let mode = select_populate_mode(repo, target_parent, args.require_cow)?;
+    let mode = select_checkout_mode(
+        repo,
+        &target,
+        target_parent,
+        Some(base.as_ref()),
+        args.require_cow,
+    )?;
 
     let sparse = validate_sparse(&args.sparse)?;
     refuse_sparse_overlay(&sparse, mode)?;
@@ -712,7 +717,7 @@ fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
 }
 
 fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
-    if let Err(error) = run_post_checkout_hook(target) {
+    if let Err(error) = run_post_checkout_hook(repo, target) {
         return Err(match release_allocation_lock(repo, target) {
             Ok(()) => error,
             Err(unlock) => error.context(format!("{unlock:#}")),
@@ -721,53 +726,14 @@ fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Run the `post-checkout` hook the way `git worktree add` does after its own
-/// checkout: from the new worktree, with a null old HEAD and the branch flag.
-/// `git hook run` also runs hooks defined in config and does nothing when there
-/// are none; Git before 2.36 has no `git hook`, so there the hook file runs
-/// directly.
-fn run_post_checkout_hook(target: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut command = if git_has_hook_command(target)? {
-        let mut command = crate::git_runner::command(target)?;
-        command.args(["hook", "run", "--ignore-missing", "post-checkout", "--"]);
-        command
-    } else {
-        let hook = target.join(git_path_output(
-            target,
-            ["rev-parse", "--git-path", "hooks/post-checkout"],
-        )?);
-        let installed = fs::metadata(&hook)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
-        if !installed {
-            return Ok(());
-        }
-        Command::new(&hook)
-    };
+fn run_post_checkout_hook(repo: &RepoContext, target: &Path) -> Result<()> {
     let head = git_path_output(target, ["rev-parse", "HEAD"])?;
-    let null = "0".repeat(head.len());
-    command.current_dir(target).args([&null, &head, "1"]);
-    run_command(&mut command, "post-checkout hook")
-}
-
-/// Whether this Git has `git hook`, which arrived in 2.36. An unreadable
-/// version is taken as a modern Git, whose own error then names the problem.
-fn git_has_hook_command(cwd: &Path) -> Result<bool> {
-    let output = crate::git_runner::command(cwd)?
-        .arg("version")
-        .output()
-        .context("run git version")?;
-    let version = String::from_utf8_lossy(&output.stdout);
-    let mut parts = version
-        .trim()
-        .trim_start_matches("git version ")
-        .split('.')
-        .map(|part| part.parse::<u32>());
-    Ok(match (parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (2, 36),
-        _ => true,
-    })
+    let status = super::checkout_hook::run(&repo.git, &repo.top_level, target, &head)?;
+    anyhow::ensure!(
+        status == 0,
+        "post-checkout hook exited with status {status}"
+    );
+    Ok(())
 }
 
 /// Create a linked worktree whose files are served by a fuse-overlayfs mount:
@@ -837,13 +803,14 @@ fn record_source(target: &Path, tree: &Path) -> Result<()> {
 
 /// Select against the destination volume before registering any Git worktree.
 pub(crate) fn registered_backend(cwd: &Path, target: &Path) -> Result<&'static str> {
-    registered_backend_for(cwd, target, "auto")
+    registered_backend_for(cwd, target, "auto", None)
 }
 
 pub(crate) fn registered_backend_for(
     cwd: &Path,
     target: &Path,
     backend: &str,
+    start: Option<&std::ffi::OsStr>,
 ) -> Result<&'static str> {
     if matches!(backend, "checkout" | "git-checkout") {
         return Ok("git-checkout");
@@ -882,7 +849,7 @@ pub(crate) fn registered_backend_for(
         target.parent().context("missing worktree parent")?,
     )?;
     if backend == "auto" {
-        return Ok(select_populate_mode(&repo, &dir, false)?.label());
+        return Ok(select_checkout_mode(&repo, target, &dir, start, false)?.label());
     }
     anyhow::ensure!(
         cow::recipe_cacheable(&repo)?,
@@ -892,7 +859,10 @@ pub(crate) fn registered_backend_for(
         "reflink" | "cow-clone" if cow::clone_supported(&repo.common_git_dir, &dir)? => {
             Ok("cow-clone")
         }
-        "overlay" | "fuse-overlayfs" if overlay::probe(&repo.common_git_dir, &dir)? => {
+        "overlay" | "fuse-overlayfs"
+            if overlay_source_compatible(cwd, target, start)?
+                && overlay::probe(&repo.common_git_dir, &dir)? =>
+        {
             Ok("overlay")
         }
         _ => bail!(
@@ -900,6 +870,60 @@ pub(crate) fn registered_backend_for(
             target.display()
         ),
     }
+}
+
+pub(super) fn select_checkout_mode(
+    repo: &RepoContext,
+    target: &Path,
+    parent: &Path,
+    start: Option<&std::ffi::OsStr>,
+    require_cow: bool,
+) -> Result<PopulateMode> {
+    let selected = select_populate_mode(repo, parent, require_cow)?;
+    if selected == PopulateMode::Overlay
+        && !overlay_source_compatible(&repo.top_level, target, start)?
+    {
+        anyhow::ensure!(
+            !require_cow
+                && !std::env::var("SIMGIT_POPULATE")
+                    .is_ok_and(|v| v.eq_ignore_ascii_case("overlay")),
+            "CWT_CAPABILITY_UNAVAILABLE: destination or source paths are unsupported by overlay"
+        );
+        return Ok(PopulateMode::GitCheckout);
+    }
+    Ok(selected)
+}
+
+/// Overlay reserves whiteout names in any component of a lower tree.
+fn overlay_source_compatible(
+    cwd: &Path,
+    target: &Path,
+    start: Option<&std::ffi::OsStr>,
+) -> Result<bool> {
+    if !overlay::representable(target) {
+        return Ok(false);
+    }
+    let Some(start) = start else { return Ok(true) };
+    // Resolve the start point with an option boundary before feeding its
+    // object ID to ls-tree. Leave invalid starts and branch errors to Git add.
+    let mut revision = start.to_owned();
+    revision.push("^{tree}");
+    let tree = git_command_at(cwd)?
+        .args(["rev-parse", "--verify", "--end-of-options"])
+        .arg(revision)
+        .output()?;
+    if !tree.status.success() {
+        return Ok(true);
+    }
+    let oid = std::str::from_utf8(&tree.stdout)?.trim_end();
+    let entries = git_output_at(cwd, ["ls-tree", "-r", "-z", "--name-only", oid])?;
+    if !entries.status.success() {
+        return Err(git_failure("inspect overlay source paths", &entries));
+    }
+    Ok(!entries
+        .stdout
+        .split(|&b| b == 0 || b == b'/')
+        .any(|part| part.starts_with(b".wh.")))
 }
 
 /// Materialize only after Git allocated the actual HEAD, admin and final path.
@@ -925,7 +949,10 @@ pub(crate) fn materialize_with_dependencies(
     }
     let repo = discover_repo(target)?;
     let actual = git_path_output(target, ["rev-parse", "HEAD"])?;
-    if !cow::recipe_cacheable(&repo)? {
+    if !cow::recipe_cacheable(&repo)?
+        || (requested == "overlay"
+            && !overlay_source_compatible(target, target, Some(actual.as_ref()))?)
+    {
         populate_git(target, &[])?;
         return Ok("git-checkout".into());
     }

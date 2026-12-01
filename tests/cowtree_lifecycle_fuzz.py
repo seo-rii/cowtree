@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Model-check randomized workspace operations against real Git registrations."""
+import argparse
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import tempfile
+
+
+@dataclass
+class Workspace:
+    ephemeral: bool
+    locked: bool = False
+    edited: bool = False
+    ignored: bool = False
+
+    def removable(self):
+        return not (self.locked or self.edited or self.ignored)
+
+
+def campaign(binary, git, root, seed, steps):
+    repo = root / "repo"
+    repo.mkdir()
+    rng = random.Random(seed)
+    env = {"PATH": os.environ["PATH"], "HOME": str(root),
+           "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
+           "SIMGIT_POPULATE": "checkout", "GIT_CONFIG_NOSYSTEM": "1"}
+    trace = []
+
+    def run(*args, success=True, cwd=repo):
+        result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, timeout=20)
+        if (result.returncode == 0) != success:
+            raise AssertionError((seed, trace, args, result.returncode, result.stderr))
+        return result.stdout
+
+    run(git, "init", "-q")
+    (repo / "tracked").write_bytes(b"base")
+    (repo / ".gitignore").write_bytes(b"private.log\n")
+    run(git, "add", ".")
+    run(git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "base")
+    shim = root / "bin" / "git"
+    run(binary, "setup", "--git", git, "--shim-dir", shim.parent)
+    run(binary, "enable")
+    slots = [root / f"wt-{i}" for i in range(4)]
+    active = {}
+    for _ in range(steps):
+        path = rng.choice(slots)
+        op = rng.choice(["add", "add", "remove", "gc", "edit", "ignore", "restore",
+                         "lock", "native-unlock", "repair", "run"])
+        state = active.get(path)
+        trace.append((op, path.name))
+        if op == "add":
+            ephemeral = rng.choice([False, True])
+            flags = ["--ephemeral"] if ephemeral else []
+            run(binary, "add", *flags, "--detach", path, "HEAD", success=state is None)
+            if state is None:
+                active[path] = Workspace(ephemeral)
+        elif op == "repair":
+            run(binary, "repair")
+        elif op == "gc":
+            run(binary, "gc")
+            active = {p: w for p, w in active.items() if not (w.ephemeral and w.removable())}
+        elif op == "remove":
+            removable = state is not None and state.removable()
+            run(binary, "remove", path, success=removable)
+            if removable:
+                del active[path]
+        elif op == "run":
+            run(binary, "run", path, "--", "true", success=state is not None)
+        elif state:
+            if op == "edit":
+                (path / "tracked").write_bytes(b"edited")
+                state.edited = True
+            elif op == "ignore":
+                (path / "private.log").write_bytes(b"private")
+                state.ignored = True
+            elif op == "restore":
+                (path / "tracked").write_bytes(b"base")
+                (path / "private.log").unlink(missing_ok=True)
+                state.edited = state.ignored = False
+            elif op == "lock":
+                run(shim, "worktree", "unlock" if state.locked else "lock", path)
+                state.locked = not state.locked
+            elif op == "native-unlock":
+                run(git, "worktree", "unlock", path)
+                run(binary, "repair")
+
+        listing = run(git, "worktree", "list", "--porcelain", "-z").split(b"\0")
+        for p in slots:
+            member = p in active
+            assert p.exists() == member, (seed, trace, p)
+            assert (b"worktree " + os.fsencode(p) in listing) == member, (seed, trace, listing)
+            if member:
+                w = active[p]
+                assert (p / "tracked").read_bytes() == (b"edited" if w.edited else b"base"), (seed, trace)
+                assert (p / "private.log").exists() == w.ignored, (seed, trace)
+                if w.ignored:
+                    assert (p / "private.log").read_bytes() == b"private", (seed, trace)
+    print(f"seed={seed} steps={steps} passed", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--seed", type=int, action="append")
+    parser.add_argument("--steps", type=int, default=80)
+    args = parser.parse_args()
+    if args.steps < 1:
+        parser.error("--steps must be positive")
+    for seed in args.seed or [1951, 9127, 45683, 63179]:
+        with tempfile.TemporaryDirectory(prefix="cowtree-model-") as temp:
+            campaign(args.binary.resolve(), Path(shutil.which("git")).resolve(), Path(temp),
+                     seed, args.steps)

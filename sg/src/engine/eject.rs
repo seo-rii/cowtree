@@ -389,11 +389,24 @@ mod linux {
                 .arg(&checkout)
                 .status()?,
         )?;
+        let copied_view = inspect(&checkout, false, true)?.0;
         ensure!(
-            inspect(&checkout, false, true)?.0 == view
-                && inspect(&w.path, false, false)?.0 == view
-                && originals(w, &upper)? == before,
-            "checkout changed while copying; retry cowtree eject"
+            inspect(&w.path, false, false)?.0 == view,
+            "CWT_WORKSPACE_BUSY workspace contents changed during eject copy; stop writers and retry cowtree eject"
+        );
+        let after = originals(w, &upper)?;
+        ensure!(
+            after.upper == before.upper,
+            "CWT_WORKSPACE_BUSY overlay upper changed during eject copy; stop writers and retry cowtree eject"
+        );
+        ensure!(
+            after.index == before.index,
+            "CWT_WORKSPACE_BUSY Git index changed during eject copy; finish Git operations and retry cowtree eject"
+        );
+        ensure!(
+            copied_view == view,
+            "eject staging copy differs from the verified workspace at {:?}; inspect the retained copy at {:?}",
+            w.path, checkout
         );
         let record = Verified {
             workspace_id: w.workspace_id.clone(),
@@ -504,8 +517,18 @@ mod linux {
             if !offline(&w.path, &pointer)? {
                 worktree::deactivate_registered(&c.common_dir, &w.path)?;
             }
-            ensure!(offline(&w.path,&pointer)? && originals(w,&r.upper)?==r.originals,
-                "offline mountpoint, upper, or Git index changed after unmount; original upper retained at {:?}",r.upper);
+            ensure!(
+                offline(&w.path, &pointer)?,
+                "offline mountpoint changed after unmount"
+            );
+            if originals(w, &r.upper)? != r.originals {
+                // A writer in an inherited mount completed after the first
+                // copy. Once its connection is gone, recopy the final view.
+                worktree::restore_deactivated(&c.common_dir, &w.path)?;
+                stage(c, w, "eject_copying", &())?;
+                ensure!(can_refresh, "workspace changed again; retry cowtree eject");
+                return convert(c, w, false);
+            }
             stage(c, w, "eject_swapping", &())?;
         }
         ensure!(
@@ -526,9 +549,13 @@ mod linux {
             File::open(&arena)?.sync_all()?;
             File::open(w.path.parent().unwrap())?.sync_all()?;
         }
-        ensure!(stat_id(&w.path)?==r.candidate && offline(&candidate,&pointer)? &&
-            inspect(&w.path,false,false)?.0==r.view && originals(w,&r.upper)?==r.originals,
-            "exchanged checkout, underlying mountpoint, upper or index changed; retained both versions");
+        ensure!(
+            stat_id(&w.path)? == r.candidate
+                && offline(&candidate, &pointer)?
+                && inspect(&w.path, false, false)?.0 == r.view
+                && originals(w, &r.upper)? == r.originals,
+            "exchanged checkout, underlying mountpoint, upper or index changed; retained both versions"
+        );
         verify_registration(c, w)?;
         match fs::read(&meta) {
             Ok(bytes) => {

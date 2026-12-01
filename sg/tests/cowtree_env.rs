@@ -163,8 +163,18 @@ case "$1" in
   pm) test "$2" = default-trusted ;;
   install)
     mkdir -p node_modules/example
+    echo '{"name":"example"}' > node_modules/example/package.json
     echo package-bytes > node_modules/example/index.js
+    if test -f patches/example.patch; then cp patches/example.patch node_modules/example/index.js; fi
     echo install >> "$HOME/install-calls"
+    if test -f "$HOME/hold-installer"; then
+      echo "$$" > "$HOME/installer-pid"
+      i=0
+      while test -f "$HOME/hold-installer" && test "$i" -lt 200; do
+        sleep .05
+        i=$((i+1))
+      done
+    fi
     if test -f "$HOME/fail-install"; then exit 42; fi
     if test -f "$HOME/kit-fixture"; then
       mkdir -p node_modules/@sveltejs/kit node_modules/.bin
@@ -174,8 +184,12 @@ case "$1" in
 set -eu
 test "$1" = sync
 echo sync >> "$HOME/sync-calls"
-mkdir -p .svelte-kit
-pwd > .svelte-kit/tsconfig.json
+if test -f needs-matcher; then test -f src/params/count.ts; fi
+out=.svelte-kit
+if test -f custom-output; then out=custom-kit; fi
+mkdir -p "$out"
+pwd > "$out/tsconfig.json"
+touch "$out/ambient.d.ts"
 KIT
       chmod 755 node_modules/@sveltejs/kit/cli
       ln -sf ../@sveltejs/kit/cli node_modules/.bin/svelte-kit
@@ -417,5 +431,273 @@ fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
     );
     f.ok(&["prepare", "../kit"])?;
     assert!(tsconfig.is_file());
+    Ok(())
+}
+
+#[test]
+fn patch_bytes_jsonc_and_unrelated_fixture_use_bun_input_semantics() -> Result<()> {
+    let f = BunProject::new()?;
+    fs::create_dir_all(f.repo.join("tests/fixtures/invalid"))?;
+    fs::write(f.repo.join("tests/fixtures/invalid/package.json"), "{oops")?;
+    fs::create_dir(f.repo.join("patches"))?;
+    fs::write(f.repo.join("patches/example.patch"), b"first")?;
+    fs::write(
+        f.repo.join("package.json"),
+        r#"{
+        // This project uses Bun's manifest parser.
+        "name":"fixture","dependencies":{"example":"1.2.3"},
+        "patchedDependencies":{"example@1.2.3":"patches/example.patch"},
+    }"#,
+    )?;
+    f.enable()?;
+    let first = f.ok(&["add", "--detach", "../patch"])?;
+    let wt = f.root.join("patch");
+    let installed = wt.join("node_modules/example/index.js");
+    assert_eq!(fs::read(&installed)?, b"first");
+    fs::write(wt.join("patches/example.patch"), b"second")?;
+    assert_eq!(
+        f.ok(&["status", "../patch"])?[0]["environment_readiness"],
+        "stale"
+    );
+    let second = f.ok(&["prepare", "../patch"])?;
+    assert_ne!(first["input_key"], second["input_key"]);
+    assert_eq!(fs::read(&installed)?, b"second");
+    fs::remove_dir_all(wt.join("node_modules/example"))?;
+    assert_eq!(
+        f.ok(&["status", "../patch"])?[0]["environment_readiness"],
+        "stale"
+    );
+    assert!(!f.cowtree(&["doctor", "--deep"])?.status.success());
+    f.ok(&["prepare", "../patch"])?;
+    assert_eq!(fs::read(installed)?, b"second");
+    Ok(())
+}
+
+#[test]
+fn local_grant_change_applies_to_ready_worktree_and_preserves_destination_edits() -> Result<()> {
+    let f = BunProject::new()?;
+    f.enable()?;
+    f.ok(&["add", "--detach", "../work"])?;
+    fs::write(f.repo.join("settings.private"), b"local")?;
+    f.ok(&[
+        "enable",
+        "--preset",
+        "bun-sveltekit",
+        "--copy-local",
+        "settings.private",
+    ])?;
+    assert_eq!(
+        f.ok(&["status", "../work"])?[0]["environment_readiness"],
+        "stale"
+    );
+    f.ok(&["prepare", "../work"])?;
+    let copy = f.root.join("work/settings.private");
+    assert_eq!(fs::read(&copy)?, b"local");
+    fs::write(&copy, b"workspace")?;
+    f.ok(&["enable", "--preset", "bun-sveltekit"])?;
+    f.ok(&["prepare", "../work"])?;
+    assert_eq!(fs::read(copy)?, b"workspace");
+    Ok(())
+}
+
+#[test]
+fn matcher_deletion_invalidates_custom_kit_output() -> Result<()> {
+    let f = BunProject::new()?;
+    fs::write(f.root.join("kit-fixture"), "")?;
+    fs::write(
+        f.repo.join("package.json"),
+        r#"{"name":"app","dependencies":{"@sveltejs/kit":"2.0.1"}}"#,
+    )?;
+    fs::write(
+        f.repo.join("bun.lock"),
+        r#"{"workspaces":{"":{}},"packages":{"@sveltejs/kit":["@sveltejs/kit@2.0.1","sha512-fixture"]}}"#,
+    )?;
+    fs::create_dir_all(f.repo.join("src/params"))?;
+    fs::write(
+        f.repo.join("src/params/count.ts"),
+        "export const match = () => true;",
+    )?;
+    fs::write(f.repo.join("needs-matcher"), "")?;
+    fs::write(f.repo.join("custom-output"), "")?;
+    fs::write(
+        f.repo.join("tsconfig.json"),
+        r#"{"extends":"./custom-kit/tsconfig.json"}"#,
+    )?;
+    f.enable()?;
+    f.ok(&["add", "--detach", "../kit"])?;
+    let wt = f.root.join("kit");
+    assert!(wt.join("custom-kit/tsconfig.json").is_file());
+    assert!(!wt.join(".svelte-kit").exists());
+    fs::remove_file(wt.join("custom-kit/tsconfig.json"))?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    f.ok(&["prepare", "../kit"])?;
+    fs::remove_file(wt.join("src/params/count.ts"))?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    assert!(!f.cowtree(&["prepare", "../kit"])?.status.success());
+    Ok(())
+}
+
+#[test]
+fn checksum_failure_inside_existing_dependency_tree_reaches_deep_doctor() -> Result<()> {
+    let f = BunProject::new()?;
+    f.enable()?;
+    f.ok(&["add", "--detach", "../work"])?;
+    f.ok(&["doctor", "--deep"])?;
+    fs::write(f.root.join("work/node_modules/example/index.js"), b"edited")?;
+    let failed = f.cowtree(&["doctor", "--deep"])?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("environment output changed"));
+    Ok(())
+}
+
+#[test]
+fn failed_copy_grant_leaves_an_unenabled_repo_and_native_shim() -> Result<()> {
+    let f = BunProject::new()?;
+    f.commit()?;
+    let shim = f.root.join("shim");
+    f.ok(&["setup", "--shim-dir", shim.to_str().unwrap()])?;
+    assert!(!f
+        .cowtree(&[
+            "enable",
+            "--preset",
+            "bun-sveltekit",
+            "--copy-local",
+            "package.json"
+        ])?
+        .status
+        .success());
+    let store = f.repo.join(".git/cowtree");
+    assert!(!store.join("enabled").exists() && !store.join("bun-policy.json").exists());
+    let child = f
+        .command(shim.join("git").to_str().unwrap())?
+        .args(["worktree", "add", "--detach", "../native"])
+        .output()?;
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(!f.root.join("install-calls").exists());
+    assert_eq!(f.ok(&["status"])?, serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
+fn surviving_installer_retains_workspace_and_builder_until_it_exits() -> Result<()> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let f = BunProject::new()?;
+    f.enable()?;
+    let hold = f.root.join("hold-installer");
+    fs::write(&hold, "")?;
+    let mut parent = f
+        .command(env!("CARGO_BIN_EXE_cowtree"))?
+        .args(["add", "--detach", "../held"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !f.root.join("installer-pid").exists() {
+        ensure!(Instant::now() < until, "installer did not reach barrier");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    parent.kill()?;
+    parent.wait()?;
+    let failed = f.cowtree(&["prepare", "../held"])?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("CWT_WORKSPACE_BUSY"));
+    assert_eq!(fs::read(f.root.join("install-calls"))?, b"install\n");
+    let dir = f.repo.join(".git/cowtree/snapshots/deps");
+    let builder = fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().to_string_lossy().starts_with(".builder-"))
+        .context("missing builder")?
+        .path();
+    let foreign = dir.join(".builder-unrecognized");
+    fs::create_dir(&foreign)?;
+    fs::write(foreign.join("data"), b"preserve")?;
+    f.ok(&["gc"])?;
+    assert!(builder.exists());
+    fs::remove_file(&hold)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while builder.exists() {
+        ensure!(
+            Instant::now() < until,
+            "completed orphaned builder was not reclaimed"
+        );
+        f.ok(&["gc"])?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(foreign.join("data"))?, b"preserve");
+    f.ok(&["prepare", "../held"])?;
+    Ok(())
+}
+
+#[test]
+fn success_from_installer_without_a_required_package_cannot_publish_ready() -> Result<()> {
+    for (group, optional) in [
+        ("dependencies", false),
+        ("devDependencies", false),
+        ("optionalDependencies", true),
+    ] {
+        let f = BunProject::new()?;
+        fs::write(
+            f.repo.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "fixture", group: {"absent": "1.0.0"}
+            }))?,
+        )?;
+        f.enable()?;
+        let result = f.cowtree(&["add", "--detach", "../work"])?;
+        assert_eq!(
+            result.status.success(),
+            optional,
+            "{group}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if !optional {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("required Bun dependency absent")
+            );
+            assert_eq!(
+                f.ok(&["status", "../work"])?[0]["lifecycle"],
+                "environment_failed"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deep_check_of_a_preexisting_dependency_root_keeps_its_user_data_private() -> Result<()> {
+    let f = BunProject::new()?;
+    fs::write(
+        f.repo.join("package.json"),
+        r#"{"name":"app","dependencies":{"example":"1.0.0"}}"#,
+    )?;
+    f.enable()?;
+    let hook = f.repo.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nmkdir -p node_modules\necho mine > node_modules/user-notes\n",
+    )?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+    f.ok(&["add", "--detach", "../work"])?;
+    let wt = f.root.join("work");
+    f.ok(&["doctor", "--deep"])?;
+    fs::remove_file(wt.join("node_modules/example/index.js"))?;
+    let bad = f.cowtree(&["doctor", "--deep"])?;
+    assert!(
+        !bad.status.success()
+            && String::from_utf8_lossy(&bad.stderr).contains("environment output changed")
+    );
+    assert!(!f.cowtree(&["remove", "../work"])?.status.success());
+    assert_eq!(fs::read(wt.join("node_modules/user-notes"))?, b"mine\n");
     Ok(())
 }
