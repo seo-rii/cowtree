@@ -673,3 +673,31 @@ fn success_from_installer_without_a_required_package_cannot_publish_ready() -> R
     }
     Ok(())
 }
+
+#[test]
+fn deep_check_of_a_preexisting_dependency_root_keeps_its_user_data_private() -> Result<()> {
+    let f = BunProject::new()?;
+    fs::write(
+        f.repo.join("package.json"),
+        r#"{"name":"app","dependencies":{"example":"1.0.0"}}"#,
+    )?;
+    f.enable()?;
+    let hook = f.repo.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nmkdir -p node_modules\necho mine > node_modules/user-notes\n",
+    )?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+    f.ok(&["add", "--detach", "../work"])?;
+    let wt = f.root.join("work");
+    f.ok(&["doctor", "--deep"])?;
+    fs::remove_file(wt.join("node_modules/example/index.js"))?;
+    let bad = f.cowtree(&["doctor", "--deep"])?;
+    assert!(
+        !bad.status.success()
+            && String::from_utf8_lossy(&bad.stderr).contains("environment output changed")
+    );
+    assert!(!f.cowtree(&["remove", "../work"])?.status.success());
+    assert_eq!(fs::read(wt.join("node_modules/user-notes"))?, b"mine\n");
+    Ok(())
+}

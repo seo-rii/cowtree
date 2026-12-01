@@ -628,9 +628,30 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
             }
         }
     }
+    // An existing node_modules may contain user files. Verify installed
+    // packages there without ever granting cleanup ownership of their root.
+    let mut package_digests = serde_json::Map::new();
+    let root = project.canonicalize()?;
+    for rel in &installed {
+        let path = root.join(rel).canonicalize()?;
+        let target = path
+            .strip_prefix(&root)
+            .context("dependency resolves outside workspace")?;
+        if target
+            .components()
+            .any(|part| part.as_os_str() == "node_modules")
+            && !roots.keys().any(|owned| target.starts_with(owned))
+        {
+            package_digests.insert(
+                rel.to_str().context("invalid package path")?.into(),
+                json!({"target":target, "digest":tree::digest(&path)?}),
+            );
+        }
+    }
     write_json(
         &receipt,
-        &json!({"schema":1,"layout":2, "key":input.readiness_key, "roots":roots,"required":required, "required_files":kit_configs, "packages":installed}),
+        &json!({"schema":1, "layout":2, "key":input.readiness_key, "roots":roots, "required":required,
+            "required_files":kit_configs, "packages":installed, "package_digests":package_digests}),
     )?;
     Ok(EnvironmentReport {
         input_key: input.readiness_key,
@@ -689,6 +710,22 @@ pub(crate) fn verify_outputs(common: &Path, project: &Path) -> Result<()> {
                 == expected.as_str().context("invalid output digest")?,
             "environment output changed at {}",
             project.join(rel).display()
+        );
+    }
+    let root = project.canonicalize()?;
+    for (name, info) in saved["package_digests"]
+        .as_object()
+        .context("missing package verification receipt")?
+    {
+        let rel = tree::relative(Path::new(name))?;
+        let target = tree::relative(Path::new(
+            info["target"].as_str().context("missing package target")?,
+        ))?;
+        let path = root.join(rel).canonicalize()?;
+        ensure!(
+            path == root.join(target) && tree::digest(&path)? == info["digest"],
+            "environment output changed at {}",
+            root.join(rel).display()
         );
     }
     Ok(())
