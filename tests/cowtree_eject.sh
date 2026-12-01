@@ -114,6 +114,31 @@ git worktree move "$ns" "$tmp/plain-after-namespace"
 race="$tmp/race"
 "$COWTREE" add -b race "$race" >/dev/null
 mkdir "$tmp/wrappers"
+export REAL_COPY
+REAL_COPY=$(command -v cp)
+cat > "$tmp/wrappers/cp" <<'COPY'
+#!/bin/sh
+"$REAL_COPY" "$@" || exit $?
+for dest do :; done
+case "$COPY_CHANGE" in
+    source) echo "late source edit" >> "$RACE_TARGET/tracked" ;;
+    candidate) echo "wrong candidate" >> "$dest/tracked" ;;
+esac
+COPY
+chmod 755 "$tmp/wrappers/cp"
+for change in source candidate; do
+    if COPY_CHANGE="$change" RACE_TARGET="$race" PATH="$tmp/wrappers:$PATH" "$COWTREE" eject "$race" >"$tmp/copy.out" 2>"$tmp/copy.err"; then
+        echo "eject accepted a changed $change" >&2; exit 1
+    fi
+    case "$change" in
+        source) grep -q 'workspace contents changed during eject copy' "$tmp/copy.err" ;;
+        candidate) grep -q 'eject staging copy differs from the verified workspace' "$tmp/copy.err" ;;
+    esac
+    mountpoint -q "$race"
+    test "$(tail -1 "$race/tracked")" = 'late source edit'
+done
+# Restore the fixture's initial bytes for the independent offline-write case below.
+printf 'base\n' > "$race/tracked"
 export REAL_FUSERMOUNT
 REAL_FUSERMOUNT=$(command -v fusermount3)
 cat > "$tmp/wrappers/fusermount3" <<'WRAPPER'
