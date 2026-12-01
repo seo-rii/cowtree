@@ -6,15 +6,13 @@ use super::locks::{
 };
 use super::maintenance::delete_branch_unguarded;
 use super::registry::{mark_ephemeral, mark_mode, worktree_admin_dir, worktree_path_for_branch};
-use super::remove::{remove_worktree_force, teardown_worktree};
+use super::remove::remove_worktree_force;
 use super::repo::{
     canonical_path, default_worktree_path, discover_repo, enclosing_working_tree, git_command_at,
     git_common_command, git_failure, git_output_at, git_output_common, git_path_output,
     resolve_commit, run_command, run_git_at,
 };
-use super::{
-    cow, emit, index, overlay, shell_quote, Caller, PopulateMode, RepoContext, WorktreeAdd,
-};
+use super::{cow, emit, index, overlay, shell_quote, PopulateMode, RepoContext, WorktreeAdd};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::fs;
@@ -163,32 +161,8 @@ pub(super) fn create_worktree(
     let _ = mark_mode(&target, mode);
 
     if args.ephemeral {
-        if let Err(error) = mark_ephemeral(&target) {
-            let mut error = error.context("mark worktree ephemeral");
-            // Teardown refuses a locked worktree.
-            let teardown = release_allocation_lock(repo, &target)
-                .and_then(|()| teardown_worktree(repo, &target, true, Caller::Cli));
-            if let Err(teardown) = teardown {
-                return Err(error.context(format!(
-                    "cleanup after ephemeral marker failure: {teardown:#}"
-                )));
-            }
-            if kind == WorktreeKind::NewBranch {
-                // This call created the branch and still holds its claim, so
-                // the primary-branch guard has nothing to protect.
-                let deleted = match reference.as_deref() {
-                    Some(reference) => {
-                        let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
-                        delete_branch_unguarded(repo, branch, true)
-                    }
-                    None => Err(anyhow::anyhow!("new branch has no reference")),
-                };
-                if let Err(delete) = deleted {
-                    error = error.context(format!("delete the new branch: {delete:#}"));
-                }
-            }
-            return Err(error);
-        }
+        mark_ephemeral(&target)
+            .with_context(|| format!("mark worktree ephemeral; preserved {}", target.display()))?;
     }
     warn_if_inside_repository(repo, &target);
 
@@ -244,6 +218,26 @@ pub(super) fn select_populate_mode(
     target_parent: &Path,
     require_cow: bool,
 ) -> Result<PopulateMode> {
+    if std::env::var("SIMGIT_POPULATE")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "checkout" | "git-checkout"))
+    {
+        anyhow::ensure!(
+            !require_cow,
+            "SIMGIT_POPULATE=checkout conflicts with --require-cow"
+        );
+        return Ok(PopulateMode::GitCheckout);
+    }
+    if !cow::recipe_cacheable(repo)? {
+        anyhow::ensure!(
+            !require_cow
+                && !matches!(
+                    std::env::var("SIMGIT_POPULATE").as_deref(),
+                    Ok("overlay" | "reflink" | "cow" | "cow-clone")
+                ),
+            "CWT_CAPABILITY_UNAVAILABLE: checkout recipe requires Git"
+        );
+        return Ok(PopulateMode::GitCheckout);
+    }
     if let Ok(forced) = std::env::var("SIMGIT_POPULATE") {
         return match forced.to_lowercase().as_str() {
             "reflink" | "cow" | "cow-clone" => {
@@ -254,10 +248,10 @@ pub(super) fn select_populate_mode(
                 }
             }
             "overlay" => {
-                if overlay::supported() {
+                if overlay::probe(&repo.common_git_dir, target_parent)? {
                     Ok(PopulateMode::Overlay)
                 } else {
-                    bail!("SIMGIT_POPULATE=overlay but fuse-overlayfs is not installed")
+                    bail!("SIMGIT_POPULATE=overlay but fuse-overlayfs is not installed or its mount probe failed")
                 }
             }
             "checkout" | "git-checkout" => {
@@ -270,16 +264,29 @@ pub(super) fn select_populate_mode(
         };
     }
 
-    // A directory no probe can be written in has no CoW to offer; only
-    // `doctor` tells that apart from "unsupported".
-    if cow::clone_supported(&repo.common_git_dir, target_parent).unwrap_or(false) {
+    // A caller can own an existing empty destination inside a read-only jobs
+    // directory. Git can populate it even though a sibling probe is forbidden.
+    let available = |result: Result<bool>| match result {
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                )
+            }) =>
+        {
+            Ok(false)
+        }
+        other => other,
+    };
+    if available(cow::clone_supported(&repo.common_git_dir, target_parent))? {
         Ok(PopulateMode::CowClone)
-    } else if overlay::supported() {
+    } else if available(overlay::probe(&repo.common_git_dir, target_parent))? {
         Ok(PopulateMode::Overlay)
     } else if require_cow {
         bail!(
             "no CoW method available: reflink cloning is unsupported here and \
-             fuse-overlayfs is not installed. Omit --require-cow to use a normal \
+             fuse-overlayfs probe was unsuccessful. Omit --require-cow to use a normal \
              Git checkout, or install fuse-overlayfs."
         )
     } else {
@@ -405,26 +412,25 @@ pub(super) fn allocate_cow_worktree(
     kind: WorktreeKind,
     sparse: &[String],
 ) -> Result<()> {
-    // The guard keeps `prune` off the baseline until population is done.
-    let baseline = cow::ensure_baseline(repo, base)?;
     register_worktree(repo, branch, target, base, kind)?;
+    let actual = git_path_output(target, ["rev-parse", "HEAD"])?;
+    populate_clone(repo, target, &actual, sparse)?;
+    finish_checkout(repo, target)
+}
 
-    let populate_result = if sparse.is_empty() {
+fn populate_clone(
+    repo: &RepoContext,
+    target: &Path,
+    commit: &str,
+    sparse: &[String],
+) -> Result<()> {
+    let baseline = cow::ensure_baseline(repo, commit)?;
+    record_source(target, &baseline.tree)?;
+    if sparse.is_empty() {
         populate_cow_worktree(target, &baseline.tree)
     } else {
         populate_sparse_cow_worktree(target, &baseline.tree, sparse)
-    };
-
-    if let Err(error) = populate_result {
-        return Err(rolled_back(
-            repo,
-            target,
-            branch,
-            kind == WorktreeKind::NewBranch,
-            error,
-        ));
     }
-    Ok(())
 }
 
 /// Populate only `sparse` directories, cloning each from the baseline.
@@ -575,12 +581,10 @@ fn is_empty_linked_worktree(target: &Path) -> bool {
     if !target.join(".git").is_file() {
         return false;
     }
-    let Ok(entries) = fs::read_dir(target) else {
+    let Ok(mut entries) = fs::read_dir(target) else {
         return false;
     };
-    entries
-        .filter_map(Result::ok)
-        .all(|entry| entry.file_name() == ".git")
+    entries.all(|entry| entry.is_ok_and(|e| e.file_name() == ".git"))
 }
 
 /// Per-file population for filesystems without directory-level cloning:
@@ -673,46 +677,7 @@ pub(super) fn allocate_git_worktree(
     // index is built first and the cone configured after it, which is the
     // order in which `sparse-checkout set` materializes the cone itself.
     register_worktree(repo, branch, target, base, kind)?;
-    if sparse.is_empty() {
-        // The checkout `git worktree add` itself would have run.
-        if let Err(error) = run_git_at(
-            target,
-            ["reset", "--hard", "--no-recurse-submodules", "--quiet"],
-        ) {
-            return Err(rolled_back(
-                repo,
-                target,
-                branch,
-                kind == WorktreeKind::NewBranch,
-                error.context("check out linked worktree"),
-            ));
-        }
-        // As with `git worktree add`, a failing hook fails the allocation but
-        // keeps the worktree.
-        if let Err(error) = run_post_checkout_hook(target) {
-            return Err(match release_allocation_lock(repo, target) {
-                Ok(()) => error,
-                Err(unlock) => error.context(format!("{unlock:#}")),
-            });
-        }
-    }
-    let populate = (|| -> Result<()> {
-        if !sparse.is_empty() {
-            run_git_at(target, ["read-tree", "HEAD"])
-                .context("initialize linked-worktree index")?;
-            configure_sparse(target, sparse)?;
-            reapply_sparse(target)?;
-            // `sparse-checkout` only writes paths whose sparsity *changed*, so
-            // files that were in the cone all along — everything directly in
-            // the repository root and in the cone's ancestors — are never
-            // materialized in a `--no-checkout` worktree. Check them out
-            // explicitly; this honors skip-worktree, so nothing outside the
-            // cone appears.
-            run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
-        }
-        ensure_clean(target)
-    })();
-    if let Err(error) = populate {
+    if let Err(error) = populate_git(target, sparse) {
         return Err(rolled_back(
             repo,
             target,
@@ -720,6 +685,32 @@ pub(super) fn allocate_git_worktree(
             kind == WorktreeKind::NewBranch,
             error,
         ));
+    }
+    finish_checkout(repo, target)
+}
+
+fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
+    if sparse.is_empty() {
+        run_git_at(
+            target,
+            ["reset", "--hard", "--no-recurse-submodules", "--quiet"],
+        )
+        .context("check out linked worktree")?;
+    } else {
+        run_git_at(target, ["read-tree", "HEAD"]).context("initialize linked-worktree index")?;
+        configure_sparse(target, sparse)?;
+        reapply_sparse(target)?;
+        run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
+    }
+    ensure_clean(target)
+}
+
+fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
+    if let Err(error) = run_post_checkout_hook(target) {
+        return Err(match release_allocation_lock(repo, target) {
+            Ok(()) => error,
+            Err(unlock) => error.context(format!("{unlock:#}")),
+        });
     }
     Ok(())
 }
@@ -733,7 +724,7 @@ fn run_post_checkout_hook(target: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let mut command = if git_has_hook_command(target)? {
-        let mut command = Command::new("git");
+        let mut command = crate::git_runner::command(target)?;
         command.args(["hook", "run", "--ignore-missing", "post-checkout", "--"]);
         command
     } else {
@@ -757,8 +748,7 @@ fn run_post_checkout_hook(target: &Path) -> Result<()> {
 /// Whether this Git has `git hook`, which arrived in 2.36. An unreadable
 /// version is taken as a modern Git, whose own error then names the problem.
 fn git_has_hook_command(cwd: &Path) -> Result<bool> {
-    let output = Command::new("git")
-        .current_dir(cwd)
+    let output = crate::git_runner::command(cwd)?
         .arg("version")
         .output()
         .context("run git version")?;
@@ -784,66 +774,177 @@ fn allocate_overlay_worktree(
     base: &str,
     kind: WorktreeKind,
 ) -> Result<()> {
-    // The guard keeps `prune` off the baseline until the marker below names it
-    // as this overlay's lower; from then on the marker protects it.
-    let baseline = cow::ensure_baseline(repo, base)?;
+    register_worktree(repo, branch, target, base, kind)?;
+    let actual = git_path_output(target, ["rev-parse", "HEAD"])?;
+    populate_overlay(repo, target, &actual, None)?;
+    finish_checkout(repo, target)
+}
 
+fn populate_overlay(
+    repo: &RepoContext,
+    target: &Path,
+    commit: &str,
+    dependencies: Option<&Path>,
+) -> Result<()> {
+    let baseline = cow::ensure_baseline(repo, commit)?;
     let overlay_dir = overlay::root(&repo.common_git_dir).join(Uuid::new_v4().to_string());
-    let upper = overlay_dir.join("upper");
-    let work = overlay_dir.join("work");
-    fs::create_dir_all(&upper).context("create overlay upperdir")?;
-    fs::create_dir_all(&work).context("create overlay workdir")?;
-
-    if let Err(error) = register_worktree(repo, branch, target, base, kind) {
-        fs::remove_dir_all(&overlay_dir).context("cleanup unused overlay state")?;
-        return Err(error);
+    let state = overlay::State {
+        overlay_dir,
+        dependencies: dependencies.map(Path::to_owned),
+        lower: Some(baseline.tree.clone()),
+    };
+    let admin = worktree_admin_dir(target)?;
+    for dir in ["upper", "work"] {
+        fs::create_dir_all(state.overlay_dir.join(dir))?;
     }
-
-    let populate = (|| -> Result<()> {
-        // The `.git` gitlink file must survive the overlay mount (which replaces
-        // the directory view), so stage it into the upperdir before mounting.
-        fs::rename(target.join(".git"), upper.join(".git"))
-            .context("stage worktree gitlink into overlay upperdir")?;
-        overlay::mount(&baseline.tree, &upper, &work, target)?;
-        run_git_at(target, ["read-tree", "HEAD"]).context("initialize overlay worktree index")?;
-        ensure_clean(target).context("verify overlay worktree")?;
-        let admin = worktree_admin_dir(target)?;
-        overlay::write_marker(
-            &admin,
-            &overlay::State {
-                overlay_dir: overlay_dir.clone(),
-                lower: Some(baseline.tree.clone()),
-            },
-        )?;
+    record_source(target, &baseline.tree)?;
+    overlay::stage_gitlink(target, &admin, &state)?;
+    overlay::activate(&admin, target, &state).with_context(|| {
+        format!(
+            "CWT_RECOVERY_REQUIRED: overlay retained at {}",
+            state.overlay_dir.display()
+        )
+    })?;
+    run_git_at(target, ["read-tree", "HEAD"]).context("initialize overlay worktree index")?;
+    if dependencies.is_some() {
+        let clean = git_output_at(target, ["status", "--porcelain", "--untracked-files=no"])?;
+        anyhow::ensure!(
+            clean.status.success() && clean.stdout.is_empty(),
+            "dependency overlay changed tracked files"
+        );
         Ok(())
-    })();
+    } else {
+        ensure_clean(target).context("verify overlay worktree")
+    }
+}
 
-    // A failure that cannot roll back keeps the allocation lock, so prune
-    // cannot drop a registration whose `.git` may exist only in the upperdir.
-    // As in `rolled_back`, the population failure stays the cause.
-    if let Err(error) = populate {
-        if let Err(unmount) = overlay::unmount(target) {
-            return Err(error.context(format!(
-                "detach failed overlay: {unmount:#}; workspace retained for recovery; {}",
-                still_locked(target)
-            )));
+fn record_source(target: &Path, tree: &Path) -> Result<()> {
+    let key = tree
+        .parent()
+        .and_then(Path::file_name)
+        .context("invalid snapshot path")?;
+    crate::journal::write(
+        &worktree_admin_dir(target)?.join("cowtree-source"),
+        key.as_encoded_bytes(),
+    )
+}
+
+/// Select against the destination volume before registering any Git worktree.
+pub(crate) fn registered_backend(cwd: &Path, target: &Path) -> Result<&'static str> {
+    registered_backend_for(cwd, target, "auto")
+}
+
+pub(crate) fn registered_backend_for(
+    cwd: &Path,
+    target: &Path,
+    backend: &str,
+) -> Result<&'static str> {
+    if matches!(backend, "checkout" | "git-checkout") {
+        return Ok("git-checkout");
+    }
+    let native = || -> Result<&'static str> {
+        anyhow::ensure!(
+            backend == "auto",
+            "CWT_CAPABILITY_UNAVAILABLE: checkout context requires native Git"
+        );
+        Ok("git-checkout")
+    };
+    let unsupported_path = |p: &Path| p.to_str().is_none_or(|s| s.contains(['\n', '\r']));
+    if unsupported_path(target) || unsupported_path(cwd) {
+        return native();
+    }
+    let bare = git_output_at(cwd, ["rev-parse", "--is-bare-repository"])?;
+    if !bare.status.success() {
+        return Err(git_failure("discover repository", &bare));
+    }
+    if bare.stdout.starts_with(b"true") {
+        return native();
+    }
+    let common = git_output_at(
+        cwd,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    if !common.status.success() {
+        return Err(git_failure("discover common directory", &common));
+    }
+    let bytes = common.stdout.strip_suffix(b"\n").unwrap_or(&common.stdout);
+    if std::str::from_utf8(bytes).is_err() || bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return native();
+    }
+    let repo = discover_repo(cwd)?;
+    let dir = super::repo::nearest_existing_directory(
+        target.parent().context("missing worktree parent")?,
+    )?;
+    if backend == "auto" {
+        return Ok(select_populate_mode(&repo, &dir, false)?.label());
+    }
+    anyhow::ensure!(
+        cow::recipe_cacheable(&repo)?,
+        "CWT_CAPABILITY_UNAVAILABLE: checkout recipe requires Git"
+    );
+    match backend {
+        "reflink" | "cow-clone" if cow::clone_supported(&repo.common_git_dir, &dir)? => {
+            Ok("cow-clone")
         }
-        // Restore Git's link before asking Git to remove its registration.
-        if !target.join(".git").exists() && upper.join(".git").exists() {
-            if let Err(restore) = fs::rename(upper.join(".git"), target.join(".git")) {
-                return Err(error.context(format!(
-                    "restore the gitlink of a failed overlay: {restore}; {}",
-                    still_locked(target)
-                )));
+        "overlay" | "fuse-overlayfs" if overlay::probe(&repo.common_git_dir, &dir)? => {
+            Ok("overlay")
+        }
+        _ => bail!(
+            "CWT_CAPABILITY_UNAVAILABLE: {backend} cannot materialize {}",
+            target.display()
+        ),
+    }
+}
+
+/// Materialize only after Git allocated the actual HEAD, admin and final path.
+/// A partial failure retains the registered path. Replaying a hard reset over
+/// a partly populated worktree would overwrite edits made during the failure.
+pub(crate) fn materialize_registered(target: &Path, requested: &str) -> Result<String> {
+    materialize_with_dependencies(target, requested, None)
+}
+
+pub(crate) fn materialize_with_dependencies(
+    target: &Path,
+    requested: &str,
+    deps: Option<&Path>,
+) -> Result<String> {
+    anyhow::ensure!(
+        is_empty_linked_worktree(target),
+        "CWT_RECOVERY_REQUIRED: {} already contains files",
+        target.display()
+    );
+    if requested == "git-checkout" {
+        populate_git(target, &[])?;
+        return Ok(requested.to_owned());
+    }
+    let repo = discover_repo(target)?;
+    let actual = git_path_output(target, ["rev-parse", "HEAD"])?;
+    if !cow::recipe_cacheable(&repo)? {
+        populate_git(target, &[])?;
+        return Ok("git-checkout".into());
+    }
+    match requested {
+        "cow-clone" => populate_clone(&repo, target, &actual, &[])?,
+        "overlay" => {
+            if let Err(error) = populate_overlay(&repo, target, &actual, deps) {
+                if !overlay::unavailable(&error) || std::env::var_os("SIMGIT_POPULATE").is_some() {
+                    return Err(error);
+                }
+                overlay::undo_unmounted_intent(&repo.common_git_dir, target, &actual)?;
+                anyhow::ensure!(
+                    is_empty_linked_worktree(target),
+                    "CWT_RECOVERY_REQUIRED: destination changed after mount refusal"
+                );
+                run_git_at(target, ["read-tree", "-m", "-u", "HEAD"])?;
+                eprintln!(
+                    "fuse-overlayfs became unavailable; completed the registered worktree with Git"
+                );
+                return Ok("git-checkout".into());
             }
         }
-        let error = rolled_back(repo, target, branch, kind == WorktreeKind::NewBranch, error);
-        return Err(match fs::remove_dir_all(&overlay_dir) {
-            Ok(()) => error,
-            Err(cleanup) => error.context(format!("cleanup failed overlay state: {cleanup}")),
-        });
+        _ => bail!("unknown source backend {requested}"),
     }
-    Ok(())
+    Ok(requested.to_owned())
 }
 
 /// True for an existing directory with no entries. A harness that pre-creates
@@ -934,6 +1035,54 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
+
+    /// Run explicitly inside a mount-capable Linux namespace in addition to
+    /// the normal checkout-only test suite.
+    #[test]
+    fn validated_dependency_lower_survives_strict_remount() -> Result<()> {
+        if std::env::var_os("COWTREE_REQUIRE_OVERLAY_TEST").is_none() {
+            return Ok(());
+        }
+        let fixture = Fixture::new()?;
+        let repo = discover_repo(&fixture.repo)?;
+        let target = fixture.root.join("linked");
+        let base = resolve_commit(&repo, "HEAD")?;
+        register_worktree(&repo, "linked", &target, &base, WorktreeKind::NewBranch)?;
+        let admin = worktree_admin_dir(&target)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let key = "a".repeat(64);
+        let snapshot = repo
+            .common_git_dir
+            .join("cowtree/snapshots/deps")
+            .join(&key);
+        let deps = snapshot.join("tree");
+        fs::create_dir_all(deps.join("node_modules/lib"))?;
+        fs::write(deps.join("node_modules/lib/entry"), b"dependency")?;
+        crate::journal::write(&admin.join("cowtree-id"), id.as_bytes())?;
+        crate::journal::write(&snapshot.join("pins").join(&id), b"pin")?;
+        crate::journal::save(
+            &snapshot.join("seal.json"),
+            &serde_json::json!({"schema":1,"key":key,"digest":"fixture"}),
+        )?;
+        populate_overlay(&repo, &target, &base, Some(&deps))?;
+        let result = (|| -> Result<()> {
+            anyhow::ensure!(fs::read(target.join("node_modules/lib/entry"))? == b"dependency");
+            fs::write(target.join("node_modules/lib/entry"), b"modified")?;
+            anyhow::ensure!(fs::read(deps.join("node_modules/lib/entry"))? == b"dependency");
+            anyhow::ensure!(Command::new("fusermount3")
+                .arg("-u")
+                .arg(&target)
+                .status()?
+                .success());
+            anyhow::ensure!(overlay::repair_registered(&repo.common_git_dir, &target)?);
+            anyhow::ensure!(fs::read(target.join("node_modules/lib/entry"))? == b"modified");
+            anyhow::ensure!(fs::read(target.join("file.txt"))? == b"content\n");
+            Ok(())
+        })();
+        let cleanup = overlay::deactivate_registered(&repo.common_git_dir, &target);
+        result?;
+        cleanup
+    }
 
     #[test]
     fn worktree_paths_with_spaces_are_supported() -> Result<()> {

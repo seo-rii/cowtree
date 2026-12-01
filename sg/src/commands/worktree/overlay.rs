@@ -1,14 +1,15 @@
 use super::registry::{admin_head, AdminHead};
-use super::repo::{canonical_path, run_command, state_dir};
+use super::repo::{canonical_path, state_dir};
 use super::RepoContext;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::fs;
+#[cfg(test)]
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
+use uuid::Uuid;
 
 const OVERLAY_MARKER: &str = "simgit-overlay";
 
@@ -16,61 +17,283 @@ const OVERLAY_MARKER: &str = "simgit-overlay";
 pub(super) struct State {
     pub(super) overlay_dir: PathBuf,
     pub(super) lower: Option<PathBuf>,
+    pub(super) dependencies: Option<PathBuf>,
 }
 
-pub(super) fn supported() -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("fuse-overlayfs").is_file()))
-        .unwrap_or(false)
+fn helper_available() -> bool {
+    cfg!(target_os = "linux")
+        && Path::new("/dev/fuse").exists()
+        && std::env::var_os("PATH")
+            .map(|paths| {
+                std::env::split_paths(&paths).any(|dir| dir.join("fuse-overlayfs").is_file())
+            })
+            .unwrap_or(false)
 }
+
+fn representable(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| !s.contains([',', ':', '\\', '\n', '\r']))
+}
+
+pub(super) fn probe(common: &Path, destination: &Path) -> Result<bool> {
+    if !helper_available() || !representable(common) || !representable(destination) {
+        return Ok(false);
+    }
+    let cache = probe_cache(common, destination, true)?;
+    if let Some(usable) = cached_probe(&cache) {
+        return Ok(usable);
+    }
+    let id = Uuid::new_v4().to_string();
+    let layers = root(common).join(format!(".probe-{id}"));
+    let view = destination.join(format!(".cowtree-probe-{id}"));
+    fs::create_dir_all(&layers)?;
+    let lower = layers.join("lower");
+    let upper = layers.join("upper");
+    let work = layers.join("work");
+    for path in [&lower, &upper, &work, &view] {
+        fs::create_dir(path)?;
+    }
+    fs::write(lower.join("check"), &id)?;
+    crate::journal::write(
+        &layers.join("probe-intent"),
+        view.as_os_str().as_encoded_bytes(),
+    )?;
+    let mounted = mount(&lower, None, &upper, &work, &view);
+    let unavailable = mounted.as_ref().is_err_and(|e| e.is::<Unavailable>());
+    let identity = observation(&view)?;
+    let mut failure = None;
+    let usable = if let Some(ident) = identity {
+        if !is_overlay(&ident) || fs::read_to_string(view.join("check")).ok().as_ref() != Some(&id)
+        {
+            bail!("CWT_MOUNT_FOREIGN: {} retained", view.display());
+        }
+        let result = (|| -> Result<bool> {
+            mounted?;
+            fs::write(view.join("check"), b"copy-up")?;
+            fs::rename(view.join("check"), view.join("renamed"))?;
+            Ok(fs::read(lower.join("check"))? == id.as_bytes()
+                && fs::read(view.join("renamed"))? == b"copy-up")
+        })();
+        unmount_observed(&view, &ident)?;
+        result?
+    } else {
+        if !unavailable {
+            failure = mounted.err();
+        }
+        false
+    };
+    fs::remove_dir(&view)?;
+    fs::remove_dir_all(layers)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if usable || unavailable {
+        save_probe(&cache, usable)?;
+    }
+    Ok(usable)
+}
+
+/// Cache definitive unsupported/denied probes for these volumes, helper
+/// identities, user namespace and boot. A changed policy invalidates the key.
+pub(super) fn cached_probe(cache: &Path) -> Option<bool> {
+    let stamp = cache.symlink_metadata().ok()?;
+    if !stamp.is_file() || stamp.modified().ok()?.elapsed().ok()?.as_secs() > 900 {
+        return None;
+    }
+    match fs::read(cache).ok()?.as_slice() {
+        b"supported" => Some(true),
+        b"unsupported" => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn save_probe(path: &Path, usable: bool) -> Result<()> {
+    crate::journal::write(path, if usable { b"supported" } else { b"unsupported" })
+}
+
+pub(super) fn probe_cache(common: &Path, destination: &Path, fuse: bool) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"probe-v2");
+    hash.update([fuse as u8]);
+    #[cfg(target_os = "linux")]
+    {
+        hash.update(serde_json::to_vec(&namespace_stamp()?)?);
+        let mounts = fs::read("/proc/self/mountinfo")?;
+        for target in [destination, common] {
+            let mut longest = 0;
+            let mut effective = None;
+            for line in mounts.split(|&b| b == b'\n') {
+                if let Some(raw) = line
+                    .split(|&b| b == b' ')
+                    .nth(4)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                {
+                    let path = decode_mount_path(raw);
+                    if target.starts_with(&path) && raw.len() >= longest {
+                        longest = raw.len();
+                        effective = Some(line);
+                    }
+                }
+            }
+            if let Some(line) = effective {
+                hash.update(line)
+            }
+        }
+    }
+    for path in [common, destination]
+        .into_iter()
+        .chain(fuse.then_some(Path::new("/dev/fuse")))
+    {
+        hash.update(path.as_os_str().as_encoded_bytes());
+        let meta = path.metadata()?;
+        hash.update(meta.dev().to_be_bytes());
+        hash.update(meta.mode().to_be_bytes());
+        hash.update(meta.uid().to_be_bytes());
+        hash.update(meta.gid().to_be_bytes());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        hash.update(
+            fs::read_link("/proc/self/ns/user")?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        for row in fs::read_to_string("/proc/self/status")?
+            .lines()
+            .filter(|l| {
+                [
+                    "Uid:",
+                    "Gid:",
+                    "Groups:",
+                    "CapEff:",
+                    "NoNewPrivs:",
+                    "Seccomp:",
+                ]
+                .iter()
+                .any(|k| l.starts_with(k))
+            })
+        {
+            hash.update(row.as_bytes());
+        }
+    }
+    for tool in ["fuse-overlayfs", "fusermount3", "fusermount"]
+        .into_iter()
+        .filter(|_| fuse)
+    {
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            if let Ok(m) = dir.join(tool).metadata() {
+                hash.update(m.dev().to_be_bytes());
+                hash.update(m.ino().to_be_bytes());
+                hash.update(m.ctime().to_be_bytes());
+                hash.update(m.ctime_nsec().to_be_bytes());
+                break;
+            }
+        }
+    }
+    Ok(state_dir(common)
+        .join("probe-results")
+        .join(crate::journal::hex(&hash.finalize())))
+}
+
+#[derive(Debug)]
+struct Unavailable(String);
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unavailable {}
 
 pub(super) fn root(common_git_dir: &Path) -> PathBuf {
     state_dir(common_git_dir).join("overlays")
 }
 
-pub(super) fn mount(lower: &Path, upper: &Path, work: &Path, mountpoint: &Path) -> Result<()> {
+fn mount(
+    lower: &Path,
+    dependencies: Option<&Path>,
+    upper: &Path,
+    work: &Path,
+    mountpoint: &Path,
+) -> Result<()> {
+    anyhow::ensure!(
+        [lower, upper, work, mountpoint]
+            .into_iter()
+            .all(representable),
+        "unsupported overlay option path"
+    );
+    let layers = match dependencies {
+        None => lower.display().to_string(),
+        Some(deps) => {
+            anyhow::ensure!(representable(deps), "unsupported dependency store path");
+            format!("{}:{}", deps.display(), lower.display())
+        }
+    };
     let opts = format!(
         "lowerdir={},upperdir={},workdir={}",
-        lower.display(),
+        layers,
         upper.display(),
         work.display()
     );
     let mut command = Command::new("fuse-overlayfs");
     command.arg("-o").arg(opts).arg(mountpoint);
-    run_command(&mut command, "mount fuse-overlayfs overlay")
+    let result = command.output().context("execute fuse-overlayfs")?;
+    if result.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&result.stderr);
+    if [
+        "Operation not permitted",
+        "Permission denied",
+        "Operation not supported",
+        "No such device",
+    ]
+    .iter()
+    .any(|msg| error.contains(msg))
+    {
+        return Err(Unavailable(error.trim().to_owned()).into());
+    }
+    bail!("mount fuse-overlayfs overlay: {}", error.trim())
 }
 
 /// Refuse teardown until the mount table confirms the overlay is detached.
-pub(super) fn unmount(mountpoint: &Path) -> Result<()> {
-    if !is_mounted(mountpoint) {
-        return Ok(());
-    }
+fn unmount_observed(mountpoint: &Path, identity: &serde_json::Value) -> Result<()> {
     for tool in ["fusermount3", "fusermount", "umount"] {
+        let current = observation(mountpoint)?;
+        if current.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            current.as_ref() == Some(identity) && is_overlay(identity),
+            "CWT_MOUNT_FOREIGN: {}",
+            mountpoint.display()
+        );
         let mut command = Command::new(tool);
         if tool != "umount" {
             command.arg("-u");
         }
         let _ = command
+            .arg("--")
             .arg(mountpoint)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if !is_mounted(mountpoint) {
-            return Ok(());
-        }
     }
-    bail!(
+    anyhow::ensure!(
+        observation(mountpoint)?.is_none(),
         "could not unmount {}; files and overlay state retained",
         mountpoint.display()
-    )
+    );
+    Ok(())
 }
 
 pub(super) fn write_marker(admin: &Path, state: &State) -> Result<()> {
     let value = json!({
         "overlay_dir": state.overlay_dir.display().to_string(),
         "lower": state.lower.as_ref().map(|path| path.display().to_string()),
+        "dependencies": state.dependencies.as_ref().map(|path| path.display().to_string()),
     });
-    fs::write(admin.join(OVERLAY_MARKER), serde_json::to_vec(&value)?)
+    crate::journal::write(&admin.join(OVERLAY_MARKER), &serde_json::to_vec(&value)?)
         .context("write overlay marker")
 }
 
@@ -87,7 +310,15 @@ pub(super) fn read_state(admin: &Path) -> Option<State> {
             .get("lower")
             .and_then(|value| value.as_str())
             .map(PathBuf::from);
-        return Some(State { overlay_dir, lower });
+        let dependencies = match value.get("dependencies") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(path) => Some(PathBuf::from(path.as_str()?)),
+        };
+        return Some(State {
+            overlay_dir,
+            lower,
+            dependencies,
+        });
     }
 
     // Backward compatibility for v0.1.2 markers, which stored only the state
@@ -96,6 +327,7 @@ pub(super) fn read_state(admin: &Path) -> Option<State> {
     (!trimmed.is_empty()).then(|| State {
         overlay_dir: PathBuf::from(trimmed),
         lower: None,
+        dependencies: None,
     })
 }
 
@@ -154,18 +386,6 @@ pub(super) fn branch(repo: &RepoContext, worktree: &Path) -> Option<String> {
 pub(super) fn admin_dir(repo: &RepoContext, worktree: &Path) -> Option<PathBuf> {
     // Without its `.git`, git walks up from `worktree` and answers for whatever
     // repository encloses it; only the registry knows this worktree then.
-    let live = live_git_dir(worktree);
-    // When `worktree` is an empty, unmounted mountpoint nested inside the
-    // common git dir (e.g. `.git/simgit/worktrees/<name>`), git's directory
-    // discovery walks past it and finds the outer repository instead. Reject
-    // that escape rather than mistaking the whole repo for this worktree's
-    // admin dir.
-    if let Some(live) = &live {
-        if live != &repo.common_git_dir {
-            return Some(live.clone());
-        }
-    }
-
     let registrations = repo.common_git_dir.join("worktrees");
     let worktree = canonical_path(worktree);
     for entry in fs::read_dir(registrations).ok()?.flatten() {
@@ -203,29 +423,49 @@ pub(super) fn resolve_gitdir(admin: &Path, recorded: &str) -> PathBuf {
     canonical_path(&admin.join(recorded.trim()))
 }
 
-pub(super) fn is_mounted(worktree: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let wanted = worktree
-            .canonicalize()
-            .unwrap_or_else(|_| worktree.to_path_buf());
-        fs::read_to_string("/proc/self/mountinfo")
-            .map(|mounts| {
-                mounts.lines().any(|line| {
-                    line.split_whitespace()
-                        .nth(4)
-                        .map(decode_mount_path)
-                        .is_some_and(|path| path == wanted)
-                })
-            })
-            // Failure to inspect mounts must never authorize deleting a live view.
-            .unwrap_or(true)
+#[cfg(target_os = "linux")]
+fn observation(worktree: &Path) -> Result<Option<serde_json::Value>> {
+    let mounts = fs::read("/proc/self/mountinfo")?;
+    let mut found = None;
+    for line in mounts.split(|&b| b == b'\n') {
+        let fields: Vec<_> = line.split(|&b| b == b' ').collect();
+        let Some(path) = fields.get(4).and_then(|v| std::str::from_utf8(v).ok()) else {
+            continue;
+        };
+        if decode_mount_path(path) != worktree {
+            continue;
+        }
+        let sep = fields
+            .iter()
+            .position(|v| *v == b"-")
+            .context("bad mount record")?;
+        anyhow::ensure!(
+            found.is_none(),
+            "CWT_MOUNT_FOREIGN: stacked mounts on {}",
+            worktree.display()
+        );
+        found = Some(json!({
+            "boot":fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+            "namespace":fs::read_link("/proc/self/ns/mnt")?.to_str(),
+            "id": std::str::from_utf8(fields[0])?,
+            "device":std::str::from_utf8(fields[2])?,
+            "root":std::str::from_utf8(fields[3])?,
+            "type":std::str::from_utf8(fields.get(sep+1).context("missing mount type")?)?,
+            "source":std::str::from_utf8(fields.get(sep+2).context("missing mount source")?)?,
+        }));
     }
+    Ok(found)
+}
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        worktree.join(".git").is_file()
-    }
+#[cfg(not(target_os = "linux"))]
+fn observation(_: &Path) -> Result<Option<serde_json::Value>> {
+    Ok(None)
+}
+
+fn is_overlay(id: &serde_json::Value) -> bool {
+    id["root"] == "/"
+        && matches!(id["type"].as_str(), Some("fuse.fuse-overlayfs" | "fuse"))
+        && matches!(id["source"].as_str(), Some("fuse-overlayfs" | "overlay"))
 }
 
 #[cfg(target_os = "linux")]
@@ -239,56 +479,363 @@ fn decode_mount_path(encoded: &str) -> PathBuf {
     )
 }
 
-pub(super) fn repair(repo: &RepoContext, worktree: &Path) -> Result<bool> {
-    let Some(state) = state(repo, worktree) else {
-        return Ok(false);
+pub(super) fn unavailable(error: &anyhow::Error) -> bool {
+    error.is::<Unavailable>()
+}
+
+fn checked_state(common: &Path, worktree: &Path) -> Result<(PathBuf, State)> {
+    let repo = RepoContext {
+        git: crate::git_runner::GitRunner::locate()?,
+        top_level: worktree.to_owned(),
+        common_git_dir: common.to_owned(),
+        main_worktree: common.to_owned(),
+        superproject: None,
     };
-    let upper = state.overlay_dir.join("upper");
-    if is_mounted(worktree) && upper_visible(&upper, worktree) {
-        return Ok(false);
-    }
-    if is_mounted(worktree) {
-        // FUSE can leave a disconnected mount-table entry after an interrupted
-        // or lazy unmount. Detach that stale entry before mounting the saved
-        // upperdir again.
-        unmount(worktree)?;
-        for _ in 0..40 {
-            if !is_mounted(worktree) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        if is_mounted(worktree) {
-            bail!(
-                "stale overlay mount could not be detached: {}",
-                worktree.display()
-            );
-        }
-    }
-    let lower = state.lower.context(
-        "overlay was created by v0.1.2 and lacks recovery metadata; remove and recreate it",
-    )?;
-    if !lower.is_dir() {
-        bail!("overlay baseline is missing: {}", lower.display());
-    }
-    let work = state.overlay_dir.join("work");
-    if !upper.is_dir() || !work.is_dir() {
-        bail!(
-            "overlay state is incomplete: {}",
-            state.overlay_dir.display()
+    let admin =
+        admin_dir(&repo, worktree).context("CWT_RECOVERY_REQUIRED: Git registration missing")?;
+    let state =
+        read_state(&admin).context("CWT_RECOVERY_REQUIRED: overlay marker missing or invalid")?;
+    let layers = &state.overlay_dir;
+    anyhow::ensure!(
+        layers.parent() == Some(root(common).as_path()) && layers.canonicalize()? == *layers,
+        "CWT_RECOVERY_REQUIRED: invalid overlay layer directory {}",
+        layers.display()
+    );
+    for name in ["upper", "work"] {
+        let layer = layers.join(name);
+        anyhow::ensure!(
+            layer.is_dir() && layer.canonicalize()? == layer,
+            "invalid overlay layer {}",
+            layer.display()
         );
     }
-    fs::create_dir_all(worktree)?;
-    mount(&lower, &upper, &work, worktree)?;
-    if !worktree.join(".git").is_file() {
-        unmount(worktree)?;
-        bail!("repaired overlay does not expose its Git worktree metadata");
+    let lower = state
+        .lower
+        .as_deref()
+        .context("CWT_RECOVERY_REQUIRED: unknown lower")?;
+    anyhow::ensure!(
+        lower.parent().and_then(Path::parent)
+            == Some(state_dir(common).join("baselines").as_path())
+            && lower.file_name() == Some("tree".as_ref())
+            && lower.is_dir()
+            && lower.canonicalize()? == lower,
+        "CWT_RECOVERY_REQUIRED: missing or unexpected source snapshot {}",
+        lower.display()
+    );
+    check_dependency_pin(common, &admin, &state)?;
+    Ok((admin, state))
+}
+
+fn check_dependency_pin(common: &Path, admin: &Path, state: &State) -> Result<()> {
+    let Some(deps) = &state.dependencies else {
+        return Ok(());
+    };
+    let snapshot = deps.parent().context("missing dependency snapshot")?;
+    let key = snapshot
+        .file_name()
+        .and_then(|v| v.to_str())
+        .context("invalid dependency key")?;
+    let workspace = fs::read_to_string(admin.join("cowtree-id"))?;
+    crate::journal::checked_uuid(&workspace)?;
+    anyhow::ensure!(
+        key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && snapshot.parent() == Some(common.join("cowtree/snapshots/deps").as_path())
+            && deps.file_name() == Some("tree".as_ref())
+            && deps.is_dir()
+            && deps.canonicalize()? == *deps
+            && snapshot
+                .join("pins")
+                .join(&workspace)
+                .symlink_metadata()?
+                .is_file(),
+        "CWT_RECOVERY_REQUIRED: invalid or unpinned dependency lower {}",
+        deps.display()
+    );
+    let seal: serde_json::Value = crate::journal::read(&snapshot.join("seal.json"))?;
+    anyhow::ensure!(
+        seal["schema"] == 1 && seal["key"] == key && seal["digest"].is_string(),
+        "invalid dependency seal"
+    );
+    let marker = admin.join("cowtree-dependency-lower");
+    if marker.try_exists()? {
+        anyhow::ensure!(
+            fs::read(marker)? == key.as_bytes(),
+            "dependency lower key changed"
+        );
     }
+    Ok(())
+}
+
+/// At common directory nodes overlay merges both directory entries. Any other
+/// collision masks a tracked node. Never follow either tree's symlink to descend.
+fn check_collisions(source: &Path, deps: &Path) -> Result<()> {
+    for child in fs::read_dir(deps)? {
+        let child = child?;
+        let name = child.file_name();
+        anyhow::ensure!(
+            name != ".git" && !name.as_encoded_bytes().starts_with(b".wh."),
+            "reserved dependency entry"
+        );
+        let tracked = source.join(&name);
+        match fs::symlink_metadata(&tracked) {
+            Ok(meta) if meta.is_dir() && child.file_type()?.is_dir() => {
+                check_collisions(&tracked, &child.path())?
+            }
+            Ok(_) => bail!(
+                "dependency lower would cover tracked path {}",
+                tracked.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn guard(state: &State) -> Vec<u8> {
+    format!(
+        "gitdir: cowtree-offline-{}\n",
+        state
+            .overlay_dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    )
+    .into_bytes()
+}
+
+pub(crate) fn registered_upper(common: &Path, target: &Path) -> Result<PathBuf> {
+    Ok(checked_state(common, target)?.1.overlay_dir.join("upper"))
+}
+
+fn check_offline(state: &State, target: &Path) -> Result<()> {
+    if let Ok(data) = fs::read(state.overlay_dir.join("namespace")) {
+        let current = namespace_stamp()?;
+        // After reboot the old mount is gone. A different namespace in this
+        // boot may still have our layers mounted, even if this one does not.
+        let saved: serde_json::Value = serde_json::from_slice(&data)?;
+        anyhow::ensure!(
+            saved["boot"] != current["boot"] || saved == current,
+            "CWT_RECOVERY_REQUIRED: different mount namespace"
+        );
+    }
+    let entries = fs::read_dir(target)?.collect::<std::io::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        entries.is_empty()
+            || (entries.len() == 1
+                && entries[0].file_name() == ".git"
+                && entries[0].file_type()?.is_file()
+                && fs::read(target.join(".git"))? == guard(state)),
+        "CWT_RECOVERY_REQUIRED: files present in offline mountpoint {}",
+        target.display()
+    );
+    Ok(())
+}
+
+fn namespace_stamp() -> Result<serde_json::Value> {
+    Ok(
+        json!({"boot":fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+        "namespace":fs::read_link("/proc/self/ns/mnt")?.to_str()}),
+    )
+}
+
+pub(super) fn activate(admin: &Path, target: &Path, state: &State) -> Result<()> {
+    let upper = state.overlay_dir.join("upper");
+    let work = state.overlay_dir.join("work");
+    let lower = state.lower.as_ref().context("overlay has no lower")?;
+    let link = upper.join(".git");
+    let expected = fs::read(&link)?;
+    let gitdir = live_git_dir_from_pointer(target, &expected);
+    anyhow::ensure!(
+        gitdir.as_deref() == Some(admin),
+        "CWT_RECOVERY_REQUIRED: wrong upper gitfile"
+    );
+    check_offline(state, target)?;
+    anyhow::ensure!(
+        observation(target)?.is_none(),
+        "CWT_MOUNT_FOREIGN: {}",
+        target.display()
+    );
+    crate::journal::write(
+        &state.overlay_dir.join("namespace"),
+        &serde_json::to_vec(&namespace_stamp()?)?,
+    )?;
+    mount(lower, state.dependencies.as_deref(), &upper, &work, target)?;
+    let id = observation(target)?.context("mount request returned without a mount")?;
+    anyhow::ensure!(
+        is_overlay(&id) && fs::read(target.join(".git"))? == expected,
+        "CWT_MOUNT_FOREIGN: {}",
+        target.display()
+    );
+    crate::journal::write(
+        &state.overlay_dir.join("mount.json"),
+        &serde_json::to_vec(&id)?,
+    )?;
+    Ok(())
+}
+
+fn live_git_dir_from_pointer(target: &Path, content: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = content
+        .strip_suffix(b"\n")
+        .unwrap_or(content)
+        .strip_prefix(b"gitdir: ")?;
+    target
+        .join(std::ffi::OsStr::from_bytes(raw))
+        .canonicalize()
+        .ok()
+}
+
+pub(super) fn stage_gitlink(target: &Path, admin: &Path, state: &State) -> Result<()> {
+    if let Some(deps) = &state.dependencies {
+        let common = admin
+            .parent()
+            .and_then(Path::parent)
+            .context("missing common directory")?;
+        check_dependency_pin(common, admin, state)?;
+        check_collisions(
+            state.lower.as_deref().context("missing source lower")?,
+            deps,
+        )?;
+        let key = deps
+            .parent()
+            .and_then(Path::file_name)
+            .context("invalid dependency key")?;
+        crate::journal::write(
+            &admin.join("cowtree-dependency-lower"),
+            key.as_encoded_bytes(),
+        )?;
+    }
+    let pointer = target.join(".git");
+    let bytes = fs::read(&pointer)?;
+    // Both a surviving admin marker and the store-side pin precede covering
+    // the mountpoint. A crash at any subsequent step keeps the exact lower.
+    write_marker(admin, state)?;
+    write_marker(&state.overlay_dir, state)?;
+    crate::journal::write(&state.overlay_dir.join("upper/.git"), &bytes)?;
+    crate::journal::write(&pointer, &guard(state))?;
+    Ok(())
+}
+
+fn owned_id(target: &Path, state: &State) -> Result<Option<serde_json::Value>> {
+    let Some(id) = observation(target)? else {
+        return Ok(None);
+    };
+    let recorded = fs::read(state.overlay_dir.join("mount.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    anyhow::ensure!(
+        is_overlay(&id) && Some(&id) == recorded.as_ref(),
+        "CWT_MOUNT_FOREIGN: unverified mount at {}",
+        target.display()
+    );
+    match fs::read(target.join(".git")) {
+        Ok(pointer) if pointer == fs::read(state.overlay_dir.join("upper/.git"))? => (),
+        Err(error) if error.raw_os_error() == Some(107) => (),
+        _ => bail!(
+            "CWT_MOUNT_FOREIGN: missing overlay gitfile at {}",
+            target.display()
+        ),
+    }
+    Ok(Some(id))
+}
+
+/// A read-only check under a shared lease. Recovery must first acquire the
+/// exclusive lifecycle lock, because it can detach a disconnected FUSE mount.
+pub(crate) fn healthy_registered(common: &Path, target: &Path) -> Result<bool> {
+    let (admin, state) = checked_state(common, target)?;
+    if owned_id(target, &state)?.is_none() {
+        return Ok(false);
+    }
+    Ok(live_git_dir(target).as_ref() == Some(&admin))
+}
+
+pub(crate) fn repair_registered(common: &Path, target: &Path) -> Result<bool> {
+    let (admin, state) = checked_state(common, target)?;
+    if let Some(id) = owned_id(target, &state)? {
+        if live_git_dir(target).as_ref() == Some(&admin) {
+            return Ok(false);
+        }
+        // A changed gitfile is user data. Only disconnect a verified dead FUSE mount.
+        match fs::read(target.join(".git")) {
+            Err(error) if error.raw_os_error() == Some(107) => unmount_observed(target, &id)?,
+            _ => bail!(
+                "CWT_RECOVERY_REQUIRED: expected Git link missing at {}",
+                target.display()
+            ),
+        }
+    }
+    activate(&admin, target, &state)?;
     Ok(true)
+}
+
+/// Strictly detach the owned mount and restore the Git link. Keep the upper
+/// and store-side pin as recoverable evidence of writes racing with removal.
+pub(crate) fn deactivate_registered(common: &Path, target: &Path) -> Result<()> {
+    let (_, state) = checked_state(common, target)?;
+    if let Some(id) = owned_id(target, &state)? {
+        unmount_observed(target, &id)?;
+    }
+    check_offline(&state, target)?;
+    crate::journal::write(
+        &target.join(".git"),
+        &fs::read(state.overlay_dir.join("upper/.git"))?,
+    )?;
+    eprintln!("Retained overlay data at {}", state.overlay_dir.display());
+    Ok(())
+}
+
+/// Roll back only the preparatory files created by a denied mount. The Git
+/// registration and chosen branch survive the switch to a native checkout.
+pub(super) fn undo_unmounted_intent(
+    common: &Path,
+    target: &Path,
+    expected_head: &str,
+) -> Result<()> {
+    let (admin, state) = checked_state(common, target)?;
+    anyhow::ensure!(
+        observation(target)?.is_none() && !state.overlay_dir.join("mount.json").try_exists()?,
+        "CWT_RECOVERY_REQUIRED: uncertain mount attempt"
+    );
+    check_offline(&state, target)?;
+    let upper = state.overlay_dir.join("upper");
+    let entries = fs::read_dir(&upper)?.collect::<std::io::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        entries.len() == 1
+            && entries[0].file_name() == ".git"
+            && !admin.join("index").try_exists()?,
+        "CWT_RECOVERY_REQUIRED: unexpected files after mount failure"
+    );
+    let link = fs::read(upper.join(".git"))?;
+    anyhow::ensure!(
+        live_git_dir_from_pointer(target, &link).as_deref() == Some(&admin),
+        "invalid Git link after failed mount"
+    );
+    crate::journal::write(&target.join(".git"), &link)?;
+    let head = super::repo::git_path_output(target, ["rev-parse", "HEAD"])?;
+    anyhow::ensure!(head == expected_head, "CWT_RECOVERY_REQUIRED: HEAD changed");
+    if state.dependencies.is_some() {
+        fs::remove_file(admin.join("cowtree-dependency-lower"))?;
+    }
+    fs::remove_file(admin.join(OVERLAY_MARKER))?;
+    fs::File::open(&admin)?.sync_all()?;
+    // The layer pin remains a recovery copy even if final checkout now fails.
+    Ok(())
+}
+
+pub(super) fn repair(repo: &RepoContext, worktree: &Path) -> Result<bool> {
+    if state(repo, worktree).is_none() {
+        return Ok(false);
+    }
+    repair_registered(&repo.common_git_dir, worktree)
 }
 
 /// Compare the two views exactly without allocating for the size of each edit.
 /// `run` checks this on every overlay reuse, even for large upperdir files.
+#[cfg(test)]
 fn files_match(upper: &Path, view: &Path) -> std::io::Result<bool> {
     let mut expected = fs::File::open(upper)?;
     let mut actual = fs::File::open(view)?;
@@ -309,6 +856,7 @@ fn files_match(upper: &Path, view: &Path) -> std::io::Result<bool> {
 /// A FUSE mount can remain listed after its userspace connection is gone. A
 /// healthy overlay must expose every normal upperdir entry through the merged
 /// view. Overlay whiteout/special entries are intentionally ignored here.
+#[cfg(test)]
 pub(super) fn upper_visible(upper: &Path, view: &Path) -> bool {
     let Ok(entries) = fs::read_dir(upper) else {
         return false;
@@ -362,6 +910,7 @@ mod tests {
         let state = State {
             overlay_dir: fixture.root.join("overlays/abc"),
             lower: Some(fixture.root.join("baseline")),
+            dependencies: None,
         };
         write_marker(&worktree_admin_dir(&worktree)?, &state)?;
         assert_eq!(super::state(&repo, &worktree), Some(state));

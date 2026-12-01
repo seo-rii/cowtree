@@ -1376,124 +1376,32 @@ fn prune_during_population_keeps_the_registration() {
     assert_eq!(entry["locked"], serde_json::Value::Null, "{entry}");
 }
 
-/// Stand in for fuse-overlayfs, so the overlay backend runs where it is not
-/// installed. The "mount" copies only the gitlink into place, so population
-/// fails, and `unmount_script` is every unmount tool. Returns `PATH`.
-/// Linux asks the mount table whether the overlay is mounted, and no fake
-/// can enter it, so these tests run only where the gitlink is the evidence.
-#[cfg(not(target_os = "linux"))]
-fn fake_overlay_tools(fixture: &Fixture, unmount_script: &str) -> std::ffi::OsString {
+/// An installed helper that exits successfully without establishing a mount is
+/// unusable. Forced mode must fail before Git registers a path or branch.
+#[test]
+fn overlay_probe_requires_a_real_mount() {
     use std::os::unix::fs::PermissionsExt;
-
-    let bin = fixture.root.join("overlay-bin");
+    let fixture = Fixture::new();
+    let bin = fixture.root.join("mock-helper");
     fs::create_dir(&bin).unwrap();
-    let tools = [
-        (
-            "fuse-overlayfs",
-            "upper=$(printf '%s' \"$2\" | sed 's/.*upperdir=\\([^,]*\\),.*/\\1/')\n\
-             cp \"$upper/.git\" \"$3/.git\"\n",
-        ),
-        ("fusermount3", unmount_script),
-        ("fusermount", unmount_script),
-        ("umount", unmount_script),
-    ];
-    for (name, body) in tools {
-        let tool = bin.join(name);
-        fs::write(&tool, format!("#!/bin/sh\n{body}")).unwrap();
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::env::join_paths(
+    let program = bin.join("fuse-overlayfs");
+    fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
-    .unwrap()
-}
-
-/// A failed overlay that cannot be unmounted is kept for recovery, and keeps
-/// its allocation lock: prune must not drop a registration whose `.git` may
-/// survive only in the upperdir. The error says how to release it.
-#[cfg(not(target_os = "linux"))]
-#[test]
-fn a_retained_overlay_keeps_its_allocation_lock() {
-    let fixture = Fixture::new();
-    let path = fake_overlay_tools(&fixture, "exit 0\n");
-    let target = fixture.root.join("overlaid");
+    .unwrap();
     let output = fixture
         .command()
-        .env("PATH", path)
         .env("SIMGIT_POPULATE", "overlay")
-        .args(["add", "agent/overlaid", "--path"])
-        .arg(&target)
+        .env("PATH", path)
+        .args(["add", "agent/probe", "--path"])
+        .arg(&fixture.worktree)
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "population did not fail");
-    assert!(stderr.contains("retained for recovery"), "{stderr}");
-    // The population failure stays the cause.
-    assert!(stderr.contains("verify overlay worktree"), "{stderr}");
-    let canonical = target.canonicalize().unwrap();
-    assert!(
-        stderr.contains(&format!("simgit unlock {}", canonical.display())),
-        "{stderr}"
-    );
-
-    let listed = fixture.run(&["list", "--json"]);
-    success(&listed);
-    let entries: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout).unwrap();
-    let entry = entries
-        .into_iter()
-        .find(|entry| entry["branch"] == "refs/heads/agent/overlaid")
-        .unwrap();
-    assert!(
-        entry["locked"]
-            .as_str()
-            .is_some_and(|reason| reason.starts_with("simgit: allocating (pid ")),
-        "{entry}"
-    );
-    let unlocked = fixture.run(&["--json", "unlock", "agent/overlaid"]);
-    success(&unlocked);
-    let report: serde_json::Value = serde_json::from_slice(&unlocked.stdout).unwrap();
-    assert_eq!(report["was_locked"], true);
-}
-
-/// The other exit that cannot roll back: the overlay unmounts, but its
-/// gitlink cannot be put back. The same rule holds.
-#[cfg(not(target_os = "linux"))]
-#[test]
-fn a_failed_gitlink_restore_keeps_the_allocation_lock() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fixture = Fixture::new();
-    let mountpoint = "for last; do :; done\nrm -f \"$last/.git\"\nchmod 555 \"$last\"\n";
-    let path = fake_overlay_tools(&fixture, mountpoint);
-    let target = fixture.root.join("overlaid");
-    let output = fixture
-        .command()
-        .env("PATH", path)
-        .env("SIMGIT_POPULATE", "overlay")
-        .args(["add", "agent/overlaid", "--path"])
-        .arg(&target)
-        .output()
-        .unwrap();
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "population did not fail");
-    assert!(stderr.contains("restore the gitlink"), "{stderr}");
-    assert!(stderr.contains("verify overlay worktree"), "{stderr}");
-    let canonical = target.canonicalize().unwrap();
-    assert!(
-        stderr.contains(&format!("simgit unlock {}", canonical.display())),
-        "{stderr}"
-    );
-    let registrations = fixture.repo.join(".git/worktrees");
-    let locked: Vec<_> = fs::read_dir(&registrations)
-        .unwrap()
-        .filter_map(|entry| fs::read_to_string(entry.unwrap().path().join("locked")).ok())
-        .collect();
-    assert_eq!(locked.len(), 1, "{locked:?}");
-    assert!(
-        locked[0].starts_with("simgit: allocating (pid "),
-        "{locked:?}"
-    );
+    assert!(!output.status.success());
+    assert!(!fixture.worktree.exists());
+    assert!(git_stdout(&fixture.repo, &["branch", "--list", "agent/probe"]).is_empty());
 }
 
 /// `git status` failing is how these tests make population fail.
@@ -1599,11 +1507,11 @@ fn a_failing_hook_stays_the_cause_when_unlock_fails_too() {
 }
 
 /// When marking an allocation ephemeral fails, the marker is the cause and
-/// the branch this call created goes, even when it is named `master`. The
+/// checkout and branch survive because its hook may already have run. The
 /// wrapper makes the marker's path a directory once Git has registered the
 /// worktree, so writing the marker fails.
 #[test]
-fn failed_ephemeral_marker_reports_the_cause_and_removes_its_new_branch() {
+fn failed_ephemeral_marker_preserves_the_checkout_and_new_branch() {
     let fixture = Fixture::new();
     git(&fixture.repo, &["branch", "-M", "main"]);
     let env = git_wrapper(
@@ -1629,8 +1537,8 @@ fn failed_ephemeral_marker_reports_the_cause_and_removes_its_new_branch() {
         "cause lost: {stderr}"
     );
     assert!(!stderr.contains("refusing to delete"), "{stderr}");
-    assert!(!branch_exists(&fixture.repo, "master"));
-    assert!(!fixture.worktree.exists());
+    assert!(branch_exists(&fixture.repo, "master"));
+    assert!(fixture.worktree.join("README.md").is_file());
     assert!(branch_exists(&fixture.repo, "main"));
 }
 

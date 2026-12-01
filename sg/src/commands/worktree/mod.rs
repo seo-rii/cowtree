@@ -214,3 +214,5 @@ pub(super) fn emit(value: &serde_json::Value) {
         serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
     );
 }
+
+pub(crate) use overlay::{registered_upper, repair_registered};

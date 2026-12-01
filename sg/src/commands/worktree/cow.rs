@@ -1,12 +1,12 @@
 use super::locks::{process_alive, temp_owner, BaselineBuildClaim};
-use super::repo::{run_command, state_dir};
+use super::repo::{git_command_at, git_failure, git_output_at, run_command, state_dir};
 use super::RepoContext;
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
@@ -27,6 +27,10 @@ pub(super) fn clone_supported(common_git_dir: &Path, destination_dir: &Path) -> 
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let cache = super::overlay::probe_cache(common_git_dir, destination_dir, false)?;
+        if let Some(usable) = super::overlay::cached_probe(&cache) {
+            return Ok(usable);
+        }
         let probe = state_dir(common_git_dir).join("clone-probes");
         fs::create_dir_all(&probe)?;
         // The source names its process and its destination, so `prune` can
@@ -37,11 +41,26 @@ pub(super) fn clone_supported(common_git_dir: &Path, destination_dir: &Path) -> 
         fs::write(&source, destination.as_os_str().as_encoded_bytes())?;
         // Probe with the exact operation `clone_tree` performs, so a positive
         // probe can never select a clone mechanism that then fails.
-        let cloned = clone_file(&source, &destination);
+        let original = destination.as_os_str().as_encoded_bytes();
+        let cloned = clone_file(&source, &destination).and_then(|()| {
+            fs::write(&destination, b"independent")?;
+            if fs::read(&source)? != original {
+                return Err(std::io::Error::other("clone did not isolate writes"));
+            }
+            Ok(())
+        });
         let _ = fs::remove_file(&destination);
         let _ = fs::remove_file(&source);
-        match cloned {
+        let usable = match cloned {
             Ok(()) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                Err(error.into())
+            }
             // The destination could not be written at all, so the clone was
             // never attempted: that is no verdict on the filesystem.
             Err(error)
@@ -56,8 +75,16 @@ pub(super) fn clone_supported(common_git_dir: &Path, destination_dir: &Path) -> 
                     format!("write a clone probe in {}", destination_dir.display())
                 })
             }
-            Err(_) => Ok(false),
-        }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Unsupported
+                    || matches!(error.raw_os_error(), Some(18 | 22 | 25 | 45 | 95)) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }?;
+        super::overlay::save_probe(&cache, usable)?;
+        Ok(usable)
     }
 }
 
@@ -209,7 +236,15 @@ pub(super) struct Baseline {
 }
 
 fn is_published(final_dir: &Path) -> bool {
-    final_dir.join("ready").is_file() && final_dir.join("tree").is_dir()
+    [final_dir.to_path_buf(), final_dir.join("tree")]
+        .iter()
+        .all(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        && ["ready", "manifest.json", "index"].iter().all(|name| {
+            final_dir
+                .join(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        })
 }
 
 /// Return `commit`'s published baseline, building it first if needed.
@@ -219,9 +254,207 @@ fn is_published(final_dir: &Path) -> bool {
 /// holds `prune` off. Publishing is one atomic rename: concurrent losers
 /// discard their tree and use the winner's. A published baseline is never
 /// mutated, and only `prune`, holding the lock exclusively, removes one.
+/// An arbitrary filter can read its cwd, the network or the clock. Native Git
+/// also owns sparse indexes and conditional includes evaluated for this path.
+pub(super) fn recipe_cacheable(repo: &RepoContext) -> Result<bool> {
+    let config = git_output_at(&repo.top_level, ["config", "-z", "--name-only", "--list"])?;
+    if !config.status.success() {
+        return Err(git_failure("read checkout configuration", &config));
+    }
+    let unsupported = config.stdout.split(|&b| b == 0).any(|key| {
+        key.starts_with(b"filter.")
+            || key.starts_with(b"includeif.")
+            || matches!(
+                key,
+                b"core.sparsecheckout"
+                    | b"core.sparsecheckoutcone"
+                    | b"core.fsmonitor"
+                    | b"core.splitindex"
+                    | b"core.symlinks"
+            )
+    });
+    let configured = git_output_at(
+        &repo.top_level,
+        ["config", "-z", "--path", "--get", "core.attributesFile"],
+    )?;
+    let relative_attributes = configured.status.success() && !configured.stdout.starts_with(b"/");
+    Ok(!unsupported
+        && !relative_attributes
+        && [
+            "GIT_INDEX_FILE",
+            "GIT_ATTR_SOURCE",
+            "GIT_ATTR_SYSTEM",
+            "GIT_ATTR_GLOBAL",
+            "GIT_CONFIG_PARAMETERS",
+        ]
+        .iter()
+        .all(|v| std::env::var_os(v).is_none()))
+}
+
+fn recipe_key(repo: &RepoContext, commit: &str) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    };
+    field(b"simgit-source-v2");
+    field(repo.common_git_dir.as_os_str().as_encoded_bytes());
+    field(std::env::consts::OS.as_bytes());
+    field(commit.as_bytes());
+    for args in [
+        vec!["config", "--null", "--list"],
+        vec!["rev-parse", "--show-object-format"],
+        vec!["version"],
+    ] {
+        let output = git_command_at(&repo.top_level)?.args(args).output()?;
+        if !output.status.success() {
+            return Err(git_failure("read checkout recipe", &output));
+        }
+        field(&output.stdout);
+    }
+    let tree = git_output_at(
+        &repo.top_level,
+        ["rev-parse", &format!("{commit}^{{tree}}")],
+    )?;
+    if !tree.status.success() {
+        return Err(git_failure("resolve source tree", &tree));
+    }
+    field(&tree.stdout);
+    let mut attrs = vec![repo.common_git_dir.join("info/attributes")];
+    if std::env::var_os("GIT_ATTR_NOSYSTEM").is_none() {
+        attrs.push(PathBuf::from("/etc/gitattributes"));
+        attrs.push(PathBuf::from("/usr/local/etc/gitattributes"));
+    }
+    let configured = git_output_at(
+        &repo.top_level,
+        ["config", "-z", "--path", "--get", "core.attributesFile"],
+    )?;
+    if configured.status.success() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = configured
+            .stdout
+            .strip_suffix(&[0])
+            .context("invalid Git attributes path")?;
+        let path = Path::new(std::ffi::OsStr::from_bytes(name));
+        anyhow::ensure!(
+            path.is_absolute(),
+            "relative core.attributesFile requires native checkout"
+        );
+        attrs.push(path.to_owned());
+    } else if configured.status.code() == Some(1) {
+        if let Some(home) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        {
+            attrs.push(home.join("git/attributes"));
+        }
+    } else {
+        return Err(git_failure("read attributes path", &configured));
+    }
+    for path in attrs {
+        field(path.as_os_str().as_encoded_bytes());
+        match fs::read(path) {
+            Ok(bytes) => {
+                field(b"present");
+                field(&bytes);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => field(b"absent"),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(format!(
+        "{commit}-{}",
+        crate::journal::hex(&hash.finalize())
+    ))
+}
+
+/// Byte paths in the seal preserve non-UTF-8 names and link targets.
+fn source_manifest(tree: &Path) -> Result<serde_json::Value> {
+    fn collect(tree: &Path, dir: &Path, rows: &mut Vec<serde_json::Value>) -> Result<()> {
+        let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let relative = path.strip_prefix(tree)?.as_os_str().as_encoded_bytes();
+            let meta = fs::symlink_metadata(&path)?;
+            let mut row = serde_json::json!({"path":relative, "mode": meta.mode()});
+            if meta.is_dir() {
+                row["type"] = "directory".into();
+                rows.push(row);
+                collect(tree, &path, rows)?;
+            } else if meta.is_file() {
+                row["type"] = "file".into();
+                let mut hasher = Sha256::new();
+                use std::io::Read;
+                let mut file = fs::File::open(&path)?;
+                let mut buffer = [0; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..n]);
+                }
+                row["sha256"] = crate::journal::hex(&hasher.finalize()).into();
+                rows.push(row);
+            } else if meta.is_symlink() {
+                row["type"] = "symlink".into();
+                row["target"] =
+                    serde_json::json!(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+                rows.push(row);
+            } else {
+                bail!("unexpected source file type in {}", path.display());
+            }
+        }
+        Ok(())
+    }
+    let mut rows = Vec::new();
+    collect(tree, tree, &mut rows)?;
+    Ok(serde_json::json!({"schema":1,"entries":rows}))
+}
+
+pub(crate) fn verify_source(common: &Path, key: &str) -> Result<()> {
+    let (commit, digest) = key.split_once('-').context("invalid source key")?;
+    anyhow::ensure!(
+        is_object_id(commit) && digest.len() == 64 && is_object_id(digest),
+        "invalid source key"
+    );
+    let dir = state_dir(common).join("baselines").join(key);
+    anyhow::ensure!(
+        is_published(&dir),
+        "CWT_RECOVERY_REQUIRED: incomplete source snapshot {}",
+        dir.display()
+    );
+    let expected: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    anyhow::ensure!(
+        source_manifest(&dir.join("tree"))? == expected,
+        "CWT_RECOVERY_REQUIRED: source snapshot integrity failure at {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Flush the immutable tree and its containing directory before publication.
+/// Symlinks persist via their parent directory, never by opening their targets.
+fn flush_tree(dir: &Path) -> Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let ty = e.file_type()?;
+        if ty.is_dir() {
+            flush_tree(&e.path())?;
+        } else if ty.is_file() {
+            fs::File::open(e.path())?.sync_all()?;
+        }
+    }
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 pub(super) fn ensure_baseline(repo: &RepoContext, commit: &str) -> Result<Baseline> {
     let root = state_dir(&repo.common_git_dir).join("baselines");
-    let final_dir = root.join(commit);
+    let key = recipe_key(repo, commit)?;
+    let final_dir = root.join(&key);
     let final_tree = final_dir.join("tree");
 
     let lock = BaselineCacheLock::shared(&repo.common_git_dir)?;
@@ -240,7 +473,7 @@ pub(super) fn ensure_baseline(repo: &RepoContext, commit: &str) -> Result<Baseli
 
     // Build once: whoever holds the claim builds, and those waiting behind it
     // find the published baseline when they get it.
-    let _build = BaselineBuildClaim::acquire(repo, commit)?;
+    let _build = BaselineBuildClaim::acquire(repo, &key)?;
     let lock = BaselineCacheLock::shared(&repo.common_git_dir)?;
     if is_published(&final_dir) {
         return reuse_published(&final_dir, final_tree, lock);
@@ -248,20 +481,33 @@ pub(super) fn ensure_baseline(repo: &RepoContext, commit: &str) -> Result<Baseli
     drop(lock);
 
     fs::create_dir_all(&root)?;
-    let temporary = root.join(format!(".{commit}.{}", Uuid::new_v4()));
+    let temporary = root.join(format!(".{key}.{}.{}", std::process::id(), Uuid::new_v4()));
     let cache = temporary.join("cache");
     let temporary_tree = cache.join("tree");
     let built = fs::create_dir_all(&temporary_tree)
         .map_err(anyhow::Error::from)
         .and_then(|()| materialize_baseline(repo, commit, &temporary_tree))
-        .and_then(|()| Ok(fs::write(cache.join("ready"), commit)?))
+        .and_then(|()| {
+            Ok(fs::write(
+                cache.join("manifest.json"),
+                serde_json::to_vec(&source_manifest(&temporary_tree)?)?,
+            )?)
+        })
+        .and_then(|()| {
+            anyhow::ensure!(
+                recipe_key(repo, commit)? == key,
+                "checkout recipe changed during snapshot build"
+            );
+            Ok(fs::write(cache.join("ready"), commit)?)
+        })
         // A published baseline never changes, so its size is measured once.
         .and_then(|()| {
             Ok(fs::write(
                 cache.join("size"),
                 tree_size(&cache).to_string(),
             )?)
-        });
+        })
+        .and_then(|()| flush_tree(&cache));
     if let Err(error) = built {
         let _ = fs::remove_dir_all(&temporary);
         return Err(error);
@@ -275,7 +521,9 @@ pub(super) fn ensure_baseline(repo: &RepoContext, commit: &str) -> Result<Baseli
         }
     };
     let published = match fs::rename(&cache, &final_dir) {
-        Ok(()) => Ok(()),
+        Ok(()) => fs::File::open(&root)?
+            .sync_all()
+            .context("flush published baseline directory"),
         // Another process won the atomic publish race.
         Err(_) if is_published(&final_dir) => Ok(()),
         Err(error) => Err(error).with_context(|| format!("publish baseline {commit}")),
@@ -289,7 +537,7 @@ pub(super) fn ensure_baseline(repo: &RepoContext, commit: &str) -> Result<Baseli
 
 /// Hand out a published baseline, marking it used for `prune`'s idle age.
 fn reuse_published(final_dir: &Path, tree: PathBuf, lock: BaselineCacheLock) -> Result<Baseline> {
-    touch(&final_dir.join("ready"))?;
+    touch(&final_dir.join("last-used"))?;
     Ok(Baseline { tree, _lock: lock })
 }
 
@@ -298,11 +546,12 @@ fn materialize_baseline(repo: &RepoContext, commit: &str, destination: &Path) ->
         .parent()
         .context("baseline destination has no parent")?
         .join("index");
-    let mut read_tree = Command::new("git");
+    let mut read_tree = git_command_at(&repo.main_worktree)?;
     read_tree
         .current_dir(&repo.main_worktree)
         .env("GIT_INDEX_FILE", &index)
-        .arg(format!("--git-dir={}", repo.common_git_dir.display()))
+        .arg("--git-dir")
+        .arg(&repo.common_git_dir)
         .args(["read-tree", commit]);
     run_command(&mut read_tree, "initialize baseline index")?;
 
@@ -310,12 +559,14 @@ fn materialize_baseline(repo: &RepoContext, commit: &str, destination: &Path) ->
     // cloned from this tree can then adopt that index and skip Git's initial
     // full rescan; see `populate_cow_worktree`. The index is published with
     // the tree and shares its lifetime.
-    let mut checkout = Command::new("git");
+    let mut checkout = git_command_at(destination)?;
     checkout
         .current_dir(&repo.main_worktree)
         .env("GIT_INDEX_FILE", &index)
-        .arg(format!("--git-dir={}", repo.common_git_dir.display()))
-        .arg(format!("--work-tree={}", destination.display()))
+        .arg("--git-dir")
+        .arg(&repo.common_git_dir)
+        .arg("--work-tree")
+        .arg(destination)
         .args(["checkout-index", "--all", "--force", "-u"]);
     run_command(
         &mut checkout,
@@ -545,7 +796,7 @@ pub(super) fn baseline_inventory(common_git_dir: &Path) -> Result<BaselineInvent
 pub(super) fn prune_baselines(
     common_git_dir: &Path,
     all: bool,
-    protected: &dyn Fn() -> HashSet<PathBuf>,
+    protected: &dyn Fn() -> Result<HashSet<PathBuf>>,
     reachable: &dyn Fn(&str) -> Result<bool>,
 ) -> Result<PruneOutcome> {
     let mut outcome = PruneOutcome {
@@ -567,12 +818,25 @@ pub(super) fn prune_baselines(
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
+        let commit = name.split('-').next().unwrap_or(&name);
+        let label = if is_object_id(commit) {
+            commit.to_owned()
+        } else {
+            name.clone()
+        };
         if name.starts_with(DOOMED_PREFIX) {
             doomed.push(path);
             continue;
         }
         let ready = path.join("ready");
-        let age_source = if ready.is_file() { &ready } else { &path };
+        let used = path.join("last-used");
+        let age_source = if used.is_file() {
+            &used
+        } else if ready.is_file() {
+            &ready
+        } else {
+            &path
+        };
         let metadata = match age_source.metadata() {
             Ok(metadata) => metadata,
             // A concurrent prune moved it out of the cache.
@@ -585,18 +849,24 @@ pub(super) fn prune_baselines(
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= BASELINE_MAX_AGE);
         if name.starts_with('.') {
-            if old {
+            if old
+                && name
+                    .split('.')
+                    .nth(2)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .is_some_and(|pid| !process_alive(pid))
+            {
                 doomed.push(path);
                 outcome.removed.push(name);
             } else {
                 outcome.retained_bytes += baseline_size(&path);
                 outcome.retained.push(name);
             }
-        } else if all || old || (ready.is_file() && is_object_id(&name) && !reachable(&name)?) {
-            candidates.push((name, path));
+        } else if all || old || (ready.is_file() && is_object_id(commit) && !reachable(commit)?) {
+            candidates.push((label, path));
         } else {
             outcome.retained_bytes += baseline_size(&path);
-            outcome.retained.push(name);
+            outcome.retained.push(label);
         }
     }
 
@@ -617,7 +887,7 @@ pub(super) fn prune_baselines(
         };
         // Read only now: an overlay that finished mounting before the lock
         // was taken has written the marker naming its lower by this point.
-        let protected = protected();
+        let protected = protected()?;
         for (name, path) in candidates {
             if protected.contains(&path.join("tree")) {
                 outcome.retained_bytes += baseline_size(&path);
@@ -685,7 +955,7 @@ fn tree_size(path: &Path) -> u64 {
     };
     let mut total = 0;
     for entry in entries.flatten() {
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
         total += if metadata.is_dir() {
@@ -698,8 +968,12 @@ fn tree_size(path: &Path) -> u64 {
 }
 
 fn touch(path: &Path) -> Result<()> {
-    let contents = fs::read(path)?;
-    fs::write(path, contents)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?
+        .set_modified(SystemTime::now())?;
     Ok(())
 }
 
@@ -712,6 +986,29 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn checkout_recipe_changes_key_and_deep_check_detects_corruption() -> Result<()> {
+        let f = Fixture::new()?;
+        let repo = discover_repo(&f.repo)?;
+        let commit = resolve_commit(&repo, "HEAD")?;
+        let before = ensure_baseline(&repo, &commit)?.tree;
+        super::super::repo::run_git_at(&f.repo, ["config", "core.autocrlf", "true"])?;
+        let after = ensure_baseline(&repo, &commit)?.tree;
+        assert_ne!(before, after);
+        assert_eq!(fs::read(after.join("file.txt"))?, b"content\r\n");
+        let key = after
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        verify_source(&repo.common_git_dir, key)?;
+        fs::write(after.join("file.txt"), b"damaged")?;
+        assert!(verify_source(&repo.common_git_dir, key).is_err());
+        Ok(())
+    }
 
     #[test]
     fn concurrent_baseline_creation_publishes_one_complete_tree() -> Result<()> {
@@ -746,7 +1043,7 @@ mod tests {
         let commit = resolve_commit(&repo, "HEAD")?;
         let incomplete = state_dir(&repo.common_git_dir)
             .join("baselines")
-            .join(&commit);
+            .join(recipe_key(&repo, &commit)?);
         fs::create_dir_all(&incomplete)?;
         fs::write(incomplete.join("sentinel"), "do not delete")?;
         assert!(ensure_baseline(&repo, &commit).is_err());

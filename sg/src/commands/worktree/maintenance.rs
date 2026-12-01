@@ -2,8 +2,8 @@ use super::hook::remove_dead_fetch_refs;
 use super::locks::remove_dead_pending;
 use super::locks::{lock_present, lock_state, RegistryLock};
 use super::registry::{
-    admin_dirs, admin_head, admin_is_ephemeral, list_worktrees, registration_gone, worktree_dirty,
-    worktree_idle, AdminHead,
+    admin_dirs, admin_head, admin_is_ephemeral, list_worktrees, registration_gone, worktree_idle,
+    AdminHead,
 };
 use super::remove::{
     admin_holds_uncommitted, head_unreached, registration_holds_uncommitted, teardown_worktree,
@@ -118,9 +118,7 @@ pub(super) fn prune_git_worktrees(repo: &RepoContext) -> Result<RegistrationPrun
         }
         let label = worktree.clone().unwrap_or_else(|| admin.clone());
         let locked = |admin: &Path| lock_present(&admin.join("locked"));
-        if locked(&admin)
-            || overlay::read_state(&admin).is_some_and(|state| state.overlay_dir.is_dir())
-        {
+        if locked(&admin) || admin.join("simgit-overlay").symlink_metadata().is_ok() {
             continue;
         }
         match head_safe_to_drop(repo, &admin) {
@@ -248,11 +246,37 @@ pub fn prune(args: WorktreePrune, json: bool) -> Result<()> {
 }
 
 /// The baselines mounted overlays use as their lower layer.
-fn overlay_lowers(repo: &RepoContext) -> HashSet<PathBuf> {
-    overlay::registrations(repo)
-        .into_iter()
-        .filter_map(|(_, state)| state.lower)
-        .collect()
+fn overlay_lowers(repo: &RepoContext) -> Result<HashSet<PathBuf>> {
+    let mut pins = HashSet::new();
+    let layers = overlay::root(&repo.common_git_dir);
+    for dir in [repo.common_git_dir.join("worktrees"), layers.clone()] {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.join("simgit-overlay").try_exists()? {
+                let state = overlay::read_state(&path).context("unreadable overlay pin")?;
+                pins.insert(
+                    state
+                        .lower
+                        .context("CWT_RECOVERY_REQUIRED: unknown overlay lower")?,
+                );
+            } else if dir == layers
+                && entry.file_type()?.is_dir()
+                && !entry.file_name().as_encoded_bytes().starts_with(b".probe-")
+            {
+                bail!(
+                    "CWT_RECOVERY_REQUIRED: unaccounted overlay {} prevents snapshot pruning",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(pins)
 }
 
 /// Prune the baseline cache, treating a baseline as live while a ref or a
@@ -261,7 +285,7 @@ fn overlay_lowers(repo: &RepoContext) -> HashSet<PathBuf> {
 pub(super) fn prune_baseline_cache(
     repo: &RepoContext,
     all: bool,
-    protected: &dyn Fn() -> HashSet<PathBuf>,
+    protected: &dyn Fn() -> Result<HashSet<PathBuf>>,
 ) -> Result<cow::PruneOutcome> {
     let reachable = |commit: &str| commit_reachable(repo, commit);
     cow::prune_baselines(&repo.common_git_dir, all, protected, &reachable)
@@ -454,7 +478,7 @@ pub(super) fn run_gc(repo: &RepoContext, args: &WorktreeGc) -> Result<GcOutcome>
             let dirty = if registration_gone(repo, &entry.path) {
                 registration_holds_uncommitted(repo, &entry.path)
             } else {
-                worktree_dirty(&entry.path)
+                super::remove::protected_changes(&entry.path)
             };
             match dirty {
                 Ok(true) => {
@@ -1000,14 +1024,14 @@ mod tests {
         // nothing reaches is kept, plain prune says why, and --all refuses.
         let in_use = cow::ensure_baseline(&repo, &orphan)?;
         let tree = in_use.tree.clone();
-        let busy = prune_baseline_cache(&repo, false, &HashSet::new)?;
+        let busy = prune_baseline_cache(&repo, false, &|| Ok(HashSet::new()))?;
         assert!(busy.cache_busy);
         assert!(busy.removed.is_empty(), "{:?}", busy.removed);
-        assert!(prune_baseline_cache(&repo, true, &HashSet::new).is_err());
+        assert!(prune_baseline_cache(&repo, true, &|| Ok(HashSet::new())).is_err());
         assert!(tree.join("file.txt").is_file());
 
         drop(in_use);
-        let freed = prune_baseline_cache(&repo, false, &HashSet::new)?;
+        let freed = prune_baseline_cache(&repo, false, &|| Ok(HashSet::new()))?;
         assert!(!freed.cache_busy);
         assert_eq!(freed.removed, vec![orphan]);
         assert!(!tree.exists());
@@ -1024,7 +1048,7 @@ mod tests {
             .join(format!(".doomed-{}-1", "a".repeat(40)));
         fs::create_dir_all(moved.join("tree"))?;
         fs::write(moved.join("ready"), "a")?;
-        let outcome = prune_baseline_cache(&repo, false, &HashSet::new)?;
+        let outcome = prune_baseline_cache(&repo, false, &|| Ok(HashSet::new()))?;
         assert!(!moved.exists());
         assert!(outcome.retained.is_empty(), "{:?}", outcome.retained);
         Ok(())
@@ -1040,7 +1064,7 @@ mod tests {
         // while this test held the cache lock holds a copy of it until it execs.
         // `prune --all` rightly refuses a busy cache instead of waiting, so wait
         // out that moment here; no simgit process forks while it holds a lock.
-        let prune_all = |protected: &dyn Fn() -> HashSet<PathBuf>| {
+        let prune_all = |protected: &dyn Fn() -> Result<HashSet<PathBuf>>| {
             for _ in 0..100 {
                 match prune_baseline_cache(&repo, true, protected) {
                     Err(error) if format!("{error:#}").contains("in use by an allocation") => {
@@ -1051,7 +1075,7 @@ mod tests {
             }
             prune_baseline_cache(&repo, true, protected)
         };
-        let protected = || HashSet::from([baseline.clone()]);
+        let protected = || Ok(HashSet::from([baseline.clone()]));
         let protected_run = prune_all(&protected)?;
         assert!(protected_run.removed.is_empty());
         assert_eq!(protected_run.retained.len(), 1);
@@ -1060,7 +1084,7 @@ mod tests {
             "a retained baseline must report its disk cost"
         );
         assert!(baseline.is_dir());
-        let full_run = prune_all(&HashSet::new)?;
+        let full_run = prune_all(&|| Ok(HashSet::new()))?;
         assert_eq!(full_run.removed.len(), 1);
         assert_eq!(full_run.retained_bytes, 0);
         assert!(!baseline.exists());
@@ -1114,7 +1138,7 @@ mod tests {
             names.sort();
             names
         };
-        let first = prune_baseline_cache(&repo, false, &HashSet::new)?;
+        let first = prune_baseline_cache(&repo, false, &|| Ok(HashSet::new()))?;
         assert_eq!(
             sorted(first.removed),
             sorted(vec![rewritten.clone(), collected])
@@ -1133,7 +1157,7 @@ mod tests {
                 detached_path.to_str().context("utf-8 path")?,
             ],
         )?;
-        let second = prune_baseline_cache(&repo, false, &HashSet::new)?;
+        let second = prune_baseline_cache(&repo, false, &|| Ok(HashSet::new()))?;
         assert_eq!(second.removed, vec![detached]);
         assert_eq!(second.retained, vec![on_branch]);
         Ok(())
@@ -1159,6 +1183,7 @@ mod tests {
         overlay::write_marker(
             &admin,
             &overlay::State {
+                dependencies: None,
                 overlay_dir,
                 lower: None,
             },

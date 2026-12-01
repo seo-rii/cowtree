@@ -29,7 +29,7 @@ unmount_and_wait() {
     local path="$1"
     fusermount3 -uz "$path" 2>/dev/null || fusermount -uz "$path"
     for _ in $(seq 1 100); do
-        if ! mount_present "$path" && ! test -e "$path/.git"; then return 0; fi
+        if ! mount_present "$path" && grep -q "^gitdir: cowtree-offline-" "$path/.git"; then return 0; fi
         sleep 0.1
     done
     fail "overlay remained accessible after unmount: $path"
@@ -97,6 +97,53 @@ echo "$repair_out"
 grep -qx preserved "$repair/preserved.txt" || fail "repair lost upperdir data"
 git -C "$repair" status --porcelain >/dev/null || fail "repaired overlay is not a usable Git worktree"
 "$SG" remove repair-me --discard-dirty --delete-branch
+
+echo "== a dead serving process recovers with its original upper =="
+dead="$("$SG" --json add dead-daemon | sed -n 's/.*"worktree": "\([^"]*\)".*/\1/p')"
+echo survives >"$dead/private.txt"
+sync "$dead/private.txt"
+python3 - "$dead" <<'KILL_HELPER'
+import os
+import pathlib
+import signal
+import sys
+
+target = os.fsencode(sys.argv[1])
+for proc in pathlib.Path("/proc").glob("[0-9]*"):
+    try:
+        args = proc.joinpath("cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        if args[-1] == target and os.path.basename(args[0]) == b"fuse-overlayfs":
+            os.kill(int(proc.name), signal.SIGKILL)
+            break
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        pass
+else:
+    sys.exit("could not identify this worktree's helper")
+KILL_HELPER
+for _ in $(seq 1 40); do
+    if ! cat "$dead/private.txt" >/dev/null 2>&1; then break; fi
+    sleep 0.05
+done
+"$SG" repair
+grep -qx survives "$dead/private.txt" || fail "dead helper lost the upper"
+"$SG" remove dead-daemon --discard-dirty
+
+echo "== a foreign mount or offline save is preserved =="
+foreign="$("$SG" --json add foreign | sed -n 's/.*"worktree": "\([^"]*\)".*/\1/p')"
+unmount_and_wait "$foreign"
+echo offline >"$foreign/editor-save"
+if "$SG" repair; then fail "repair covered an offline save"; fi
+grep -qx offline "$foreign/editor-save"
+mv "$foreign/editor-save" "$tmp/recovered-save"
+mkdir "$tmp/foreign-lower" "$tmp/foreign-upper" "$tmp/foreign-work"
+echo other >"$tmp/foreign-lower/evidence"
+fuse-overlayfs -o "lowerdir=$tmp/foreign-lower,upperdir=$tmp/foreign-upper,workdir=$tmp/foreign-work" "$foreign"
+if "$SG" repair; then fail "repair adopted a foreign mount"; fi
+if "$SG" remove foreign --discard-dirty; then fail "remove detached a foreign mount"; fi
+grep -qx other "$foreign/evidence"
+unmount_and_wait "$foreign"
+"$SG" repair
+"$SG" remove foreign
 
 echo "== run reuses and repairs an existing overlay =="
 resume="$("$SG" --json add resume-me | sed -n 's/.*"worktree": "\(.*\)".*/\1/p')"

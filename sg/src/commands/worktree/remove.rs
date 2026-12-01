@@ -18,6 +18,36 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
+/// Ignored paths are excluded from ordinary Git status, including private
+/// databases and credentials. Do not infer disposal permission from ignores.
+pub(super) fn protected_changes(target: &Path) -> Result<bool> {
+    let output = git_output_at(
+        target,
+        [
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored",
+            "--untracked-files=all",
+            "--no-renames",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(git_failure("inspect worktree changes", &output));
+    }
+    for entry in output.stdout.split(|&b| b == 0) {
+        if let Some(path) = entry.strip_prefix(b"!! ") {
+            bail!(
+                "CWT_UNKNOWN_IGNORED_DATA: preserved {} in {}",
+                String::from_utf8_lossy(path),
+                target.display()
+            );
+        }
+    }
+    Ok(!output.stdout.is_empty())
+}
+
 /// Recheck dirty state at teardown so a command finishing during GC selection
 /// cannot turn a previously clean workspace into silently discarded work.
 pub(super) fn teardown_worktree(
@@ -48,12 +78,12 @@ pub(super) fn teardown_worktree(
     }
     // Report uncommitted work in simgit's own terms on every path: Git's
     // `worktree remove` only knows about --force, not about --commit.
-    if !discard_dirty && worktree_dirty(target)? {
+    if !discard_dirty && protected_changes(target)? {
         return Err(dirty_refusal());
     }
-    let result = if let Some(state) = overlay::state(repo, target) {
+    let result = if overlay::state(repo, target).is_some() {
         let lock = WorktreeLock::acquire(repo, target)?;
-        if !discard_dirty && worktree_dirty(target)? {
+        if !discard_dirty && protected_changes(target)? {
             return Err(dirty_refusal());
         }
         // Dropping the registration below would refuse this only after the
@@ -65,9 +95,11 @@ pub(super) fn teardown_worktree(
                 target.display()
             );
         }
-        overlay::unmount(target)?;
-        remove_dir_if_present(target)?;
-        remove_dir_if_present(&state.overlay_dir)?;
+        overlay::deactivate_registered(&repo.common_git_dir, target)?;
+        // The guard's underlying directory may have received new data while
+        // offline. Remove only the expected gitfile and an *empty* directory.
+        fs::remove_file(target.join(".git"))?;
+        fs::remove_dir(target).context("preserve unexpected offline mountpoint files")?;
         lock.release()?;
         let _registry = RegistryLock::exclusive(repo)?;
         drop_gone_registration(repo, target, discard_dirty, &discard)
@@ -377,14 +409,6 @@ fn prune_empty_worktree_dirs(repo: &RepoContext, target: &Path) {
         if fs::remove_dir(dir).is_err() || dir.file_name() == Some(OsStr::new(".simgit")) {
             break;
         }
-    }
-}
-
-fn remove_dir_if_present(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
     }
 }
 
