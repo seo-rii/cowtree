@@ -101,6 +101,7 @@ pub struct WorktreeRemove {
 
 #[derive(Debug)]
 pub(super) struct RepoContext {
+    pub(super) git: crate::git_runner::GitRunner,
     pub(super) top_level: PathBuf,
     pub(super) common_git_dir: PathBuf,
     /// The main working tree; the parent of a bare repository named `.git`;

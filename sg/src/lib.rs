@@ -57,6 +57,7 @@
 //! ```
 
 mod commands;
+pub mod git_runner;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

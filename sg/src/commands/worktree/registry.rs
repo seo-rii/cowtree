@@ -11,14 +11,16 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::{Duration, SystemTime};
 
 /// Run git on the registration `admin`, from the main checkout.
 pub(super) fn git_at_admin(repo: &RepoContext, admin: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
-        .current_dir(&repo.main_worktree)
-        .arg(format!("--git-dir={}", admin.display()))
+    let mut select = std::ffi::OsString::from("--git-dir=");
+    select.push(admin);
+    repo.git
+        .command(&repo.main_worktree)
+        .arg(select)
         .args(args)
         .output()
         .context("run git")

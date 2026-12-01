@@ -152,6 +152,7 @@ pub(super) fn discover_repo(path: &Path) -> Result<RepoContext> {
     let main_worktree = find_main_worktree(&top_level, &common_git_dir);
     let superproject = find_superproject(&main_worktree, &common_git_dir);
     Ok(RepoContext {
+        git: crate::git_runner::GitRunner::locate()?,
         top_level,
         common_git_dir,
         main_worktree,
@@ -243,12 +244,15 @@ fn find_superproject(main_worktree: &Path, common_git_dir: &Path) -> Option<Supe
 /// `--separate-git-dir` repository), this is the common git dir, as before.
 fn find_main_worktree(top_level: &Path, common_git_dir: &Path) -> PathBuf {
     let common = canonical_path(common_git_dir);
-    let configured = Command::new("git")
-        .current_dir(common_git_dir)
-        .arg(format!("--git-dir={}", common_git_dir.display()))
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
+    let configured = crate::git_runner::command(common_git_dir)
         .ok()
+        .and_then(|mut git| {
+            git.arg("--git-dir")
+                .arg(common_git_dir)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .ok()
+        })
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|top| canonical_path(Path::new(top.trim())))
@@ -446,10 +450,10 @@ pub(super) fn run_retrying_half_written_registration(
 /// `repo.top_level` is not a substitute, because inside a linked worktree it
 /// *is* the directory being removed.
 pub(super) fn git_common_command(repo: &RepoContext) -> Command {
-    let mut command = Command::new("git");
-    command
-        .current_dir(&repo.main_worktree)
-        .arg(format!("--git-dir={}", repo.common_git_dir.display()));
+    let mut command = repo.git.command(&repo.main_worktree);
+    let mut git_dir = std::ffi::OsString::from("--git-dir=");
+    git_dir.push(&repo.common_git_dir);
+    command.arg(git_dir);
     command
 }
 
@@ -457,11 +461,8 @@ pub(super) fn git_common_command(repo: &RepoContext) -> Command {
 /// than in the inherited working directory, which simgit may have deleted.
 pub(super) fn git_command_at(path: &Path) -> Result<Command> {
     let path = absolute_path(path.to_path_buf())?;
-    let mut command = Command::new("git");
-    command
-        .current_dir(nearest_existing_directory(&path)?)
-        .arg("-C")
-        .arg(&path);
+    let mut command = crate::git_runner::command(&nearest_existing_directory(&path)?)?;
+    command.arg("-C").arg(&path);
     Ok(command)
 }
 
