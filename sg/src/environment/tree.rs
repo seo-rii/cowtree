@@ -307,3 +307,133 @@ pub(super) fn portable(builder: &Path, input: &super::Inputs, approved_lock: boo
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::environment::Temporary;
+    use std::ffi::OsStr;
+    use std::os::unix::{ffi::OsStrExt, net::UnixListener};
+
+    #[test]
+    fn checked_copy_detaches_bun_cache_inodes_and_preserves_package_layout() -> Result<()> {
+        let temp = Temporary::create(&std::env::temp_dir())?;
+        let builder = temp.0.join("builder");
+        let modules = Path::new("node_modules");
+        let package = builder.join(modules).join("pkg");
+        let snapshot = temp.0.join("snapshot");
+        let copy = snapshot.join(modules).join("pkg");
+        fs::create_dir_all(&package)?;
+        fs::create_dir(package.join("empty"))?;
+        fs::create_dir_all(builder.join("packages/local"))?;
+        symlink("../packages/local", builder.join(modules).join("local"))?;
+        let name = OsStr::from_bytes(b"bin-\xff");
+        let cache = temp.0.join("bun-cache-entry");
+        fs::write(&cache, b"\0bin\xff")?;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o751))?;
+        fs::hard_link(&cache, package.join(name))?;
+        fs::set_permissions(&package, fs::Permissions::from_mode(0o750))?;
+
+        copy_checked(&builder, &snapshot, modules, true)?;
+        assert_eq!(
+            digest(&builder.join(modules))?,
+            digest(&snapshot.join(modules))?
+        );
+        assert!(copy.join("empty").is_dir());
+        assert_eq!(
+            fs::read_link(snapshot.join(modules).join("local"))?,
+            Path::new("../packages/local")
+        );
+        assert_eq!(fs::metadata(&copy)?.mode() & 0o777, 0o750);
+        assert_eq!(fs::metadata(copy.join(name))?.mode() & 0o777, 0o751);
+        assert_ne!(
+            fs::metadata(&cache)?.ino(),
+            fs::metadata(copy.join(name))?.ino()
+        );
+        fs::write(copy.join(name), b"updated")?;
+        assert_eq!(fs::read(&cache)?, b"\0bin\xff");
+        assert_eq!(fs::read(package.join(name))?, b"\0bin\xff");
+        Ok(())
+    }
+
+    #[test]
+    fn digest_is_order_independent_and_binds_name_mode_bytes_type_and_link_text() -> Result<()> {
+        let temp = Temporary::create(&std::env::temp_dir())?;
+        let left = temp.0.join("left");
+        let right = temp.0.join("right");
+        for (root, order) in [(&left, ["a", "b"]), (&right, ["b", "a"])] {
+            fs::create_dir(root)?;
+            for name in order {
+                fs::write(root.join(name), b"same")?;
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o640))?;
+            }
+            symlink("a", root.join("entry"))?;
+        }
+        let original = digest(&left)?;
+        assert_eq!(digest(&right)?, original);
+        let a = right.join("a");
+        fs::write(&a, b"diff")?;
+        assert_ne!(digest(&right)?, original);
+        fs::write(&a, b"same")?;
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o740))?;
+        assert_ne!(digest(&right)?, original);
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o640))?;
+        fs::rename(&a, right.join("c"))?;
+        assert_ne!(digest(&right)?, original);
+        fs::rename(right.join("c"), &a)?;
+        fs::remove_file(right.join("entry"))?;
+        symlink("b", right.join("entry"))?;
+        assert_ne!(digest(&right)?, original);
+        fs::remove_file(right.join("entry"))?;
+        fs::write(right.join("entry"), b"a")?;
+        assert_ne!(digest(&right)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_dependency_links_prevent_any_payload_publication() -> Result<()> {
+        let temp = Temporary::create(&std::env::temp_dir())?;
+        let builder = temp.0.join("builder");
+        let modules = Path::new("node_modules");
+        fs::create_dir_all(builder.join(modules))?;
+        fs::create_dir(builder.join(".git"))?;
+        fs::write(temp.0.join("outside"), b"user data")?;
+        fs::write(builder.join("source"), b"source")?;
+        symlink("../outside", builder.join("indirect"))?;
+        let absolute = builder.join("source");
+        let link = builder.join(modules).join("link");
+        for target in [
+            absolute.as_path(),
+            Path::new("../../outside"),
+            Path::new("../indirect"),
+            Path::new("missing"),
+            Path::new("link"),
+            Path::new("../.git"),
+        ] {
+            symlink(target, &link)?;
+            let dest = temp.0.join("destination");
+            assert!(
+                copy_checked(&builder, &dest, modules, false).is_err(),
+                "{target:?}"
+            );
+            assert!(!dest.exists(), "{target:?}");
+            fs::remove_file(&link)?;
+        }
+        fs::create_dir(builder.join(modules).join(".git"))?;
+        assert!(copy_checked(&builder, &temp.0.join("destination"), modules, false).is_err());
+        assert_eq!(fs::read(temp.0.join("outside"))?, b"user data");
+        Ok(())
+    }
+
+    #[test]
+    fn live_socket_is_neither_digestible_nor_copyable() -> Result<()> {
+        let temp = Temporary::create(&std::env::temp_dir())?;
+        let socket = temp.0.join("socket");
+        let _listener = UnixListener::bind(&socket)?;
+        let target = temp.0.join("copy");
+        assert!(digest(&socket).is_err());
+        assert!(copy_tree(&socket, &target, false).is_err());
+        assert!(!target.exists());
+        Ok(())
+    }
+}

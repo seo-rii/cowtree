@@ -1,12 +1,12 @@
-//! A real frozen Bun workspace graph, prepared in independent Git worktrees.
+//! Environment lifecycle through the CLI, plus a real frozen Bun workspace graph.
 //! Run the opt-in integration with `cargo test --test cowtree_env -- --ignored`.
 use anyhow::{ensure, Context, Result};
 use simgit_cli::environment;
 use std::{
     env, fs,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 use uuid::Uuid;
 
@@ -151,5 +151,271 @@ fn bun_fixture() -> Result<()> {
     environment::prepare(&common, &b)?;
     assert_eq!(fs::read(b.join(".env.local"))?, b"user change");
     assert!(!environment::disposable_roots(&common, &b)?.contains(&PathBuf::from(".env.local")));
+    Ok(())
+}
+
+// The stub keeps default tests offline and makes a mid-install failure reproducible.
+// Every other subprocess, including Git and cowtree, is the actual executable.
+const TEST_BUN: &str = r#"#!/bin/sh
+set -eu
+case "$1" in
+  --no-env-file) echo '{"versions":{"bun":"fixture"},"arch":"fixture","os":"linux","libc":"fixture"}' ;;
+  pm) test "$2" = default-trusted ;;
+  install)
+    mkdir -p node_modules/example
+    echo package-bytes > node_modules/example/index.js
+    echo install >> "$HOME/install-calls"
+    if test -f "$HOME/fail-install"; then exit 42; fi
+    if test -f "$HOME/kit-fixture"; then
+      mkdir -p node_modules/@sveltejs/kit node_modules/.bin
+      echo '{"name":"@sveltejs/kit","bin":"cli"}' > node_modules/@sveltejs/kit/package.json
+      cat > node_modules/@sveltejs/kit/cli <<'KIT'
+#!/bin/sh
+set -eu
+test "$1" = sync
+echo sync >> "$HOME/sync-calls"
+mkdir -p .svelte-kit
+pwd > .svelte-kit/tsconfig.json
+KIT
+      chmod 755 node_modules/@sveltejs/kit/cli
+      ln -sf ../@sveltejs/kit/cli node_modules/.bin/svelte-kit
+    fi ;;
+  *) exit 2 ;;
+esac
+"#;
+
+struct BunProject {
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+impl Drop for BunProject {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl BunProject {
+    fn new() -> Result<Self> {
+        let root = env::temp_dir().join(format!("cowtree-bun-cli-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let repo = root.join("repo");
+        let fixture = Self { root, repo };
+        fs::create_dir(&fixture.repo)?;
+        let bin = fixture.root.join("bin");
+        fs::create_dir(&bin)?;
+        fs::write(bin.join("bun"), TEST_BUN)?;
+        fs::set_permissions(bin.join("bun"), fs::Permissions::from_mode(0o700))?;
+        fixture.git(&["init", "-q"])?;
+        fs::write(fixture.repo.join("package.json"), r#"{"name":"fixture"}"#)?;
+        fs::write(
+            fixture.repo.join("bun.lock"),
+            r#"{"workspaces":{"":{}},"packages":{}}"#,
+        )?;
+        fs::write(
+            fixture.repo.join(".gitignore"),
+            "node_modules/\n.svelte-kit/\n*.private\n",
+        )?;
+        fs::write(
+            fixture.repo.join(".cowtree.toml"),
+            "version = 1\n[workspace]\nbackend = \"git-checkout\"\nreadiness = \"environment\"\n",
+        )?;
+        Ok(fixture)
+    }
+
+    fn command(&self, exe: &str) -> Result<Command> {
+        let path = env::var_os("PATH").context("missing PATH")?;
+        let mut cmd = Command::new(exe);
+        cmd.env_clear()
+            .current_dir(&self.repo)
+            .env("HOME", &self.root)
+            .env(
+                "PATH",
+                env::join_paths(
+                    std::iter::once(self.root.join("bin")).chain(env::split_paths(&path)),
+                )?,
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        Ok(cmd)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<()> {
+        let out = self.command("git")?.args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<()> {
+        self.git(&["add", "."])?;
+        self.git(&[
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Fixture",
+            "commit",
+            "-qm",
+            "fixture",
+        ])
+    }
+
+    fn cowtree(&self, args: &[&str]) -> Result<Output> {
+        Ok(self
+            .command(env!("CARGO_BIN_EXE_cowtree"))?
+            .arg("--json")
+            .args(args)
+            .output()?)
+    }
+
+    fn ok(&self, args: &[&str]) -> Result<serde_json::Value> {
+        let out = self.cowtree(args)?;
+        ensure!(
+            out.status.success(),
+            "cowtree {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    fn enable(&self) -> Result<()> {
+        self.commit()?;
+        self.ok(&["enable", "--preset", "bun-sveltekit"])?;
+        Ok(())
+    }
+}
+
+#[test]
+fn failed_install_preserves_registration_and_retries_environment_only() -> Result<()> {
+    let f = BunProject::new()?;
+    f.enable()?;
+    let hooks = f.repo.join(".git/hooks");
+    let hook = hooks.join("post-checkout");
+    fs::write(&hook, "#!/bin/sh\necho checkout >> \"$HOME/hook-calls\"\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+    let fail = f.root.join("fail-install");
+    fs::write(&fail, "")?;
+    let failed = f.cowtree(&["add", "-b", "feature", "../feature"])?;
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(err.contains("CWT_ENVIRONMENT_FAILED"), "{err}");
+    let before = f.ok(&["status", "../feature"])?;
+    assert_eq!(before[0]["git_readiness"], "ready");
+    assert_eq!(before[0]["lifecycle"], "environment_failed");
+    let worktree = f.root.join("feature");
+    assert!(worktree.join(".git").is_file());
+    f.git(&["show-ref", "--verify", "--quiet", "refs/heads/feature"])?;
+    let store = f.repo.join(".git/cowtree/snapshots/deps");
+    if store.try_exists()? {
+        for entry in fs::read_dir(store)? {
+            let entry = entry?;
+            assert!(
+                !entry.file_type()?.is_dir(),
+                "left an incomplete snapshot or builder at {:?}",
+                entry.path()
+            );
+        }
+    }
+
+    fs::remove_file(fail)?;
+    let recovered = f.ok(&["prepare", "../feature"])?;
+    assert_eq!(recovered["workspace_id"], before[0]["workspace_id"]);
+    assert_eq!(recovered["environment_readiness"], "ready");
+    assert_eq!(
+        fs::read(worktree.join("node_modules/example/index.js"))?,
+        b"package-bytes\n"
+    );
+    f.ok(&["prepare", "../feature"])?;
+    assert_eq!(fs::read(f.root.join("hook-calls"))?, b"checkout\n");
+    assert_eq!(
+        fs::read(f.root.join("install-calls"))?,
+        b"install\ninstall\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn local_copy_grant_refuses_tracked_generated_and_linked_sources() -> Result<()> {
+    let f = BunProject::new()?;
+    f.enable()?;
+    let local = f.repo.join("credentials.private");
+    fs::write(&local, b"private fixture")?;
+    fs::create_dir(f.repo.join("node_modules"))?;
+    fs::write(f.repo.join("node_modules/user-data"), b"private output")?;
+    symlink(&local, f.repo.join("linked.private"))?;
+    for path in [
+        "package.json",
+        "node_modules/user-data",
+        "linked.private",
+        ".git/config",
+    ] {
+        let out = f.cowtree(&["enable", "--preset", "bun-sveltekit", "--copy-local", path])?;
+        assert!(!out.status.success(), "{path}");
+        assert!(!f.repo.join(".git/cowtree/copy-local.json").exists());
+    }
+    f.ok(&[
+        "enable",
+        "--preset",
+        "bun-sveltekit",
+        "--copy-local",
+        "credentials.private",
+    ])?;
+    f.ok(&["add", "--detach", "../local"])?;
+    let copied = f.root.join("local/credentials.private");
+    assert_eq!(fs::read(&copied)?, b"private fixture");
+    assert_eq!(fs::metadata(&copied)?.mode() & 0o777, 0o600);
+    assert_ne!(fs::metadata(&copied)?.ino(), fs::metadata(&local)?.ino());
+    fs::write(&copied, b"workspace secret")?;
+    let remove = f.cowtree(&["remove", "../local"])?;
+    assert!(!remove.status.success());
+    assert_eq!(fs::read(&copied)?, b"workspace secret");
+    assert_eq!(fs::read(local)?, b"private fixture");
+    Ok(())
+}
+
+#[test]
+fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
+    let f = BunProject::new()?;
+    fs::write(f.root.join("kit-fixture"), "")?;
+    fs::write(
+        f.repo.join("package.json"),
+        r#"{"name":"app","dependencies":{"@sveltejs/kit":"2.0.1"}}"#,
+    )?;
+    fs::write(
+        f.repo.join("bun.lock"),
+        r#"{"workspaces":{"":{}},"packages":{"@sveltejs/kit":["@sveltejs/kit@2.0.1","sha512-fixture"]}}"#,
+    )?;
+    f.enable()?;
+    let first = f.ok(&["add", "--detach", "../kit"])?;
+    let worktree = f.root.join("kit");
+    let sync_calls = f.root.join("sync-calls");
+    assert_eq!(fs::read(&sync_calls)?, b"sync\n");
+    let routes = worktree.join("src/routes/search");
+    fs::create_dir_all(&routes)?;
+    fs::write(routes.join("+page.svelte"), "<h1>Search</h1>")?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    assert_eq!(fs::read(&sync_calls)?, b"sync\n");
+    let after = f.ok(&["prepare", "../kit"])?;
+    assert_eq!(after["environment_readiness"], "ready");
+    assert_ne!(first["input_key"], after["input_key"]);
+    assert_eq!(fs::read(&sync_calls)?, b"sync\nsync\n");
+    let tsconfig = worktree.join(".svelte-kit/tsconfig.json");
+    assert_eq!(
+        fs::read_to_string(&tsconfig)?.trim_end(),
+        worktree.canonicalize()?.to_str().unwrap()
+    );
+    fs::remove_file(&tsconfig)?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    f.ok(&["prepare", "../kit"])?;
+    assert!(tsconfig.is_file());
     Ok(())
 }

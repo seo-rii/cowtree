@@ -555,3 +555,86 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
         private_reason: reason,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::environment::Temporary;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn runtime_stub(temp: &Temporary) -> Result<PathBuf> {
+        let path = temp.0.join("bun");
+        fs::write(&path, "#!/bin/sh\nprintf '%s\\n' '{\"arch\":\"test\"}'\n")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(path)
+    }
+
+    #[test]
+    fn bun_lock_distinguishes_workspace_external_and_unpinned_resolutions() -> Result<()> {
+        let temp = Temporary::create(&env::temp_dir())?;
+        let bun = runtime_stub(&temp)?;
+        for (resolution, integrity, external, unsealed) in [
+            ("pkg@workspace:packages/p", None, false, false),
+            ("pkg@file:../pkg", None, true, true),
+            ("pkg@link:/outside", None, true, true),
+            ("pkg@1.2.3", Some("sha512-fixture"), false, false),
+            ("pkg@1.2.3", None, false, true),
+        ] {
+            let mut row = vec![resolution];
+            row.extend(integrity);
+            let lock = serde_json::to_vec(&serde_json::json!({
+                "workspaces": {"": {}, "packages/p": {}}, "packages": {"pkg": row}
+            }))?;
+            let info = runtime(&bun, Some(&lock))?;
+            assert_eq!(info["workspaces"], serde_json::json!(["", "packages/p"]));
+            assert_eq!(info["external"], external, "{resolution:?}");
+            assert_eq!(info["unsealed"], unsealed, "{resolution:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_bun_lock_shapes_fail_with_a_known_runtime() -> Result<()> {
+        let temp = Temporary::create(&env::temp_dir())?;
+        let bun = runtime_stub(&temp)?;
+        for lock in [
+            "{",
+            "{}",
+            r#"{"workspaces":[],"packages":{}}"#,
+            r#"{"workspaces":{},"packages":null}"#,
+            r#"{"workspaces":{},"packages":{"pkg":{}}}"#,
+            r#"{"workspaces":{},"packages":{"pkg":[]}}"#,
+            r#"{"workspaces":{},"packages":{"pkg":[false]}}"#,
+        ] {
+            assert!(runtime(&bun, Some(lock.as_bytes())).is_err(), "{lock}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safe_read_rejects_metadata_parent_traversal_and_symlink_inputs() -> Result<()> {
+        let temp = Temporary::create(&env::temp_dir())?;
+        let project = temp.0.join("project");
+        let private = temp.0.join("private");
+        fs::create_dir(&project)?;
+        fs::create_dir(&private)?;
+        fs::write(private.join("package.json"), b"outside")?;
+        fs::write(project.join("package.json"), b"inside")?;
+        symlink(&private, project.join("dir-link"))?;
+        symlink(private.join("package.json"), project.join("file-link"))?;
+        fs::create_dir(project.join(".git"))?;
+        fs::write(project.join(".git/config"), b"metadata")?;
+        assert_eq!(safe_read(&project, Path::new("package.json"))?, b"inside");
+        for rel in [
+            "dir-link/package.json",
+            "file-link",
+            ".git/config",
+            "../private/package.json",
+            "",
+            "/",
+        ] {
+            assert!(safe_read(&project, Path::new(rel)).is_err(), "{rel:?}");
+        }
+        Ok(())
+    }
+}
