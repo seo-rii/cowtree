@@ -270,3 +270,514 @@ fn claude_hook_replays_one_allocation_and_protects_another_session() {
     ok(event(remove));
     assert!(!Path::new(path).exists());
 }
+
+fn report(root: &Temp, args: &[&str]) -> serde_json::Value {
+    let out = ok(cli(root, &["--json"]).args(args).output().unwrap());
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn refused(root: &Temp, args: &[&str], diagnostic: &str) {
+    let out = cli(root, args).output().unwrap();
+    assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(diagnostic), "{args:?}: {err}");
+}
+
+fn path_in(value: &serde_json::Value, field: &str) -> PathBuf {
+    PathBuf::from(value[field].as_str().unwrap())
+}
+
+#[test]
+fn failed_hook_preserves_the_index_working_copy_and_failure_across_repair() {
+    let root = fixture();
+    fs::write(root.0.join("hooks/post-checkout"), b"#!/bin/sh\nset -e\nprintf 'hook ran\\n' >> \"$COUNTER\"\nprintf 'staged' > tracked\ngit add -- tracked\nprintf 'unstaged' > tracked\nexit 17\n").unwrap();
+    let out = cli(&root, &["add", "-b", "feature", "../wt"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(17), "{out:?}");
+    let wt = root.0.join("wt");
+    for _ in 0..2 {
+        ok(cli(&root, &["repair"]).output().unwrap());
+        let w = &report(&root, &["status", "../wt"])[0];
+        assert_eq!(w["lifecycle"], "hook_failed");
+        assert_eq!(w["git_readiness"], "hook_failed");
+        refused(
+            &root,
+            &["run", "../wt", "--", "touch", "should-not-run"],
+            "CWT_RECOVERY_REQUIRED",
+        );
+        assert!(!wt.join("should-not-run").exists());
+        assert_eq!(git(&wt, &["show", ":tracked"]).stdout, b"staged");
+        assert_eq!(fs::read(wt.join("tracked")).unwrap(), b"unstaged");
+        assert_eq!(git(&wt, &["branch", "--show-current"]).stdout, b"feature\n");
+        assert_eq!(fs::read(root.0.join("count")).unwrap(), b"hook ran\n");
+    }
+}
+
+#[test]
+fn gc_retires_only_clean_ephemeral_work_and_keeps_separate_index_contents() {
+    let root = fixture();
+    let clean = report(
+        &root,
+        &["add", "--ephemeral", "-b", "disposable", "../clean"],
+    );
+    let dirty = report(&root, &["add", "--ephemeral", "-b", "edits", "../edits"]);
+    let private = report(
+        &root,
+        &["add", "--ephemeral", "-b", "private", "../private"],
+    );
+    report(&root, &["add", "-b", "persistent", "../persistent"]);
+    let edits = root.0.join("edits");
+    fs::write(edits.join("tracked"), b"in the index").unwrap();
+    git(&edits, &["add", "--", "tracked"]);
+    fs::write(edits.join("tracked"), b"in the worktree").unwrap();
+    let ignored = root.0.join("private/local.private");
+    fs::write(&ignored, b"local database").unwrap();
+
+    let gc = report(&root, &["gc"]);
+    let retired = gc["retired"].as_array().unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0]["workspace_id"], clean["workspace_id"]);
+    assert_eq!(
+        fs::read(path_in(&retired[0], "retained_files").join("tracked")).unwrap(),
+        b"committed"
+    );
+    assert!(!root.0.join("clean").exists());
+    git(
+        &root.0.join("repo"),
+        &["show-ref", "--verify", "refs/heads/disposable"],
+    );
+    let kept = gc["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 2);
+    for expected in [dirty, private] {
+        assert!(kept
+            .iter()
+            .any(|v| v["workspace_id"] == expected["workspace_id"]));
+    }
+    assert_eq!(git(&edits, &["show", ":tracked"]).stdout, b"in the index");
+    assert_eq!(fs::read(edits.join("tracked")).unwrap(), b"in the worktree");
+    assert_eq!(fs::read(ignored).unwrap(), b"local database");
+    assert_eq!(
+        fs::read(root.0.join("persistent/tracked")).unwrap(),
+        b"committed"
+    );
+    assert!(report(&root, &["gc"])["retired"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn detached_tip_can_be_retired_after_a_ref_is_created_for_it() {
+    let root = fixture();
+    let w = report(&root, &["add", "--ephemeral", "--detach", "../wt"]);
+    let wt = root.0.join("wt");
+    fs::write(wt.join("tracked"), b"detached commit").unwrap();
+    git(&wt, &["commit", "-aqm", "private detached tip"]);
+    let head = git(&wt, &["rev-parse", "HEAD"]).stdout;
+    assert!(git(&wt, &["for-each-ref", "--contains=HEAD"])
+        .stdout
+        .is_empty());
+    refused(&root, &["remove", "../wt"], "detached HEAD");
+    let gc = report(&root, &["gc"]);
+    assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]).stdout, head);
+    git(&wt, &["branch", "saved-detached-tip"]);
+    let gc = report(&root, &["gc"]);
+    assert_eq!(gc["retired"][0]["workspace_id"], w["workspace_id"]);
+    let repo = root.0.join("repo");
+    assert_eq!(
+        git(&repo, &["rev-parse", "saved-detached-tip"]).stdout,
+        head
+    );
+    assert_eq!(
+        git(&repo, &["show", "saved-detached-tip:tracked"]).stdout,
+        b"detached commit"
+    );
+}
+
+#[test]
+fn active_git_operation_blocks_gc_even_with_clean_porcelain() {
+    let root = fixture();
+    let w = report(
+        &root,
+        &["add", "--ephemeral", "-b", "merge-target", "../wt"],
+    );
+    let repo = root.0.join("repo");
+    git(&repo, &["commit", "--allow-empty", "-qm", "merge source"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]).stdout;
+    let wt = root.0.join("wt");
+    git(
+        &wt,
+        &[
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            std::str::from_utf8(&commit).unwrap().trim_end(),
+        ],
+    );
+    assert!(git(&wt, &["status", "--porcelain", "-z"]).stdout.is_empty());
+    let merge_head = path_in(&w, "git_admin_dir").join("MERGE_HEAD");
+    assert_eq!(fs::read(&merge_head).unwrap(), commit);
+    assert_eq!(
+        report(&root, &["gc"])["kept"][0]["workspace_id"],
+        w["workspace_id"]
+    );
+    refused(&root, &["remove", "../wt"], "Git operation");
+    assert_eq!(fs::read(merge_head).unwrap(), commit);
+    git(&wt, &["merge", "--abort"]);
+    assert_eq!(
+        report(&root, &["gc"])["retired"][0]["workspace_id"],
+        w["workspace_id"]
+    );
+}
+
+#[test]
+fn manager_cannot_retire_a_worktree_after_native_git_replaces_its_lock() {
+    let root = fixture();
+    let w = report(&root, &["add", "--ephemeral", "-b", "feature", "../wt"]);
+    let repo = root.0.join("repo");
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "operator inspection",
+            "../wt",
+        ],
+    );
+    let lock = path_in(&w, "git_admin_dir").join("locked");
+    let original = fs::read(&lock).unwrap();
+    refused(&root, &["remove", "../wt"], "lock has changed");
+    let gc = report(&root, &["gc"]);
+    assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
+    assert_eq!(fs::read(lock).unwrap(), original);
+    assert_eq!(
+        git(&root.0.join("wt"), &["branch", "--show-current"]).stdout,
+        b"feature\n"
+    );
+}
+
+#[test]
+fn late_save_through_open_file_descriptor_reaches_retained_tree() {
+    use std::io::Write;
+    let root = fixture();
+    let w = report(&root, &["add", "-b", "feature", "../wt"]);
+    let wt = root.0.join("wt");
+    let mut writer = fs::OpenOptions::new()
+        .append(true)
+        .open(wt.join("tracked"))
+        .unwrap();
+    let removed = report(&root, &["remove", "../wt"]);
+    writer.write_all(b" and saved after removal").unwrap();
+    writer.sync_all().unwrap();
+    let retained = path_in(&removed, "retained_files");
+    let admin = path_in(&removed, "retained_registration");
+    assert_eq!(
+        fs::read(retained.join("tracked")).unwrap(),
+        b"committed and saved after removal"
+    );
+    assert_eq!(
+        fs::read(admin.join("cowtree-id")).unwrap(),
+        w["workspace_id"].as_str().unwrap().as_bytes()
+    );
+    assert!(!wt.exists());
+    assert!(
+        git(&root.0.join("repo"), &["worktree", "list", "--porcelain"])
+            .stdout
+            .split(|b| *b == b'\n')
+            .all(|line| line != b"branch refs/heads/feature")
+    );
+    git(
+        &root.0.join("repo"),
+        &["show-ref", "--verify", "refs/heads/feature"],
+    );
+}
+
+#[test]
+fn repair_never_adopts_a_path_reused_by_an_unmanaged_git_registration() {
+    let root = fixture();
+    let original = report(&root, &["add", "-b", "previous", "../wt"]);
+    let repo = root.0.join("repo");
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    git(&repo, &["worktree", "remove", "../wt"]);
+    // Disable the test hook for this independent native allocation.
+    git(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-b",
+            "replacement",
+            "../wt",
+        ],
+    );
+    let wt = root.0.join("wt");
+    fs::write(wt.join("operator.private"), b"replacement data").unwrap();
+    let real_admin = git(&wt, &["rev-parse", "--absolute-git-dir"]).stdout;
+    assert!(
+        !Path::new(std::str::from_utf8(&real_admin).unwrap().trim_end())
+            .join("cowtree-id")
+            .exists()
+    );
+    for args in [
+        &["repair"][..],
+        &["remove", "../wt"],
+        &["run", "../wt", "--", "touch", "unexpected"],
+    ] {
+        assert!(
+            !cli(&root, args).output().unwrap().status.success(),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        report(&root, &["status", "../wt"])[0]["workspace_id"],
+        original["workspace_id"]
+    );
+    assert_eq!(
+        git(&wt, &["branch", "--show-current"]).stdout,
+        b"replacement\n"
+    );
+    assert_eq!(
+        fs::read(wt.join("operator.private")).unwrap(),
+        b"replacement data"
+    );
+    assert!(!wt.join("unexpected").exists());
+}
+
+#[test]
+fn launcher_exit_codes_release_its_lease_for_removal() {
+    let root = fixture();
+    let w = report(&root, &["add", "-b", "feature", "../wt"]);
+    fs::write(root.0.join("wt/private-script"), b"#!/bin/sh\nexit 0\n").unwrap();
+    for (command, expected) in [
+        (vec!["./missing-program"], 127),
+        (vec!["./private-script"], 126),
+        (vec!["sh", "-c", "kill -TERM $$"], 128 + libc::SIGTERM),
+        (vec!["sh", "-c", "printf '%s' \"$COWTREE_WORKSPACE_ID\" > ../actual-id; pwd > ../actual-cwd; exit 42"], 42),
+    ] {
+        let out = cli(&root, &["run", "../wt", "--"]).args(command).output().unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.0.join("actual-id")).unwrap(),
+        w["workspace_id"].as_str().unwrap()
+    );
+    let wt = path_in(&w, "path");
+    assert_eq!(
+        fs::read_to_string(root.0.join("actual-cwd"))
+            .unwrap()
+            .trim_end(),
+        wt.to_str().unwrap()
+    );
+    fs::remove_file(wt.join("private-script")).unwrap();
+    assert_eq!(
+        report(&root, &["remove", "../wt"])["workspace_id"],
+        w["workspace_id"]
+    );
+}
+
+fn wait_for_file(path: &Path) {
+    let start = std::time::Instant::now();
+    while !path.is_file() {
+        assert!(
+            start.elapsed().as_secs() < 10,
+            "timed out waiting for {path:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn killing_the_launcher_leaves_its_child_lease_live_until_child_exit() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let root = fixture();
+    let w = report(&root, &["add", "--ephemeral", "-b", "feature", "../wt"]);
+    let mut launcher = cli(
+        &root,
+        &[
+            "run",
+            "../wt",
+            "--",
+            "sh",
+            "-c",
+            "touch ../running; read -r line; printf 'child done'",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    // Keep the child's stdin open independently of Child::wait.
+    let gate = launcher.stdin.take().unwrap();
+    let mut stdout = launcher.stdout.take().unwrap();
+    wait_for_file(&root.0.join("running"));
+    launcher.kill().unwrap();
+    assert_eq!(launcher.wait().unwrap().signal(), Some(libc::SIGKILL));
+    refused(&root, &["remove", "../wt"], "CWT_WORKSPACE_BUSY");
+    let gc = report(&root, &["gc"]);
+    assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
+    assert!(gc["kept"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("CWT_WORKSPACE_BUSY"));
+    drop(gate);
+    let mut finished = String::new();
+    stdout.read_to_string(&mut finished).unwrap();
+    assert_eq!(finished, "child done");
+    // EOF tells us all stdout FDs are closed. The kernel may still be
+    // releasing other descriptors during this child's exit.
+    let start = std::time::Instant::now();
+    loop {
+        let gc = report(&root, &["gc"]);
+        if let Some(retired) = gc["retired"].as_array().unwrap().first() {
+            assert_eq!(retired["workspace_id"], w["workspace_id"]);
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "lease outlived child: {gc}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn killed_in_flight_hook_keeps_observable_effects_without_replaying_it() {
+    let root = fixture();
+    fs::write(
+        root.0.join("hooks/post-checkout"),
+        br#"#!/bin/sh
+set -e
+printf 'called\n' >> "$COUNTER"
+printf 'hook edit' > tracked
+touch ../hook-running
+i=0
+while test ! -e ../release-hook; do
+    i=$((i+1))
+    test "$i" -lt 500 || exit 2
+    sleep 0.02
+done
+touch ../hook-finished
+"#,
+    )
+    .unwrap();
+    let mut add = cli(&root, &["add", "-b", "feature", "../wt"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_file(&root.0.join("hook-running"));
+    add.kill().unwrap();
+    assert_eq!(add.wait().unwrap().signal(), Some(libc::SIGKILL));
+    fs::write(root.0.join("release-hook"), "").unwrap();
+    wait_for_file(&root.0.join("hook-finished"));
+    for _ in 0..2 {
+        refused(&root, &["repair"], "CWT_HOOK_OUTCOME_UNKNOWN");
+        assert_eq!(
+            report(&root, &["status", "../wt"])[0]["git_readiness"],
+            "hook_outcome_unknown"
+        );
+        assert_eq!(fs::read(root.0.join("count")).unwrap(), b"called\n");
+        assert_eq!(fs::read(root.0.join("wt/tracked")).unwrap(), b"hook edit");
+    }
+    ok(cli(&root, &["eject", "../wt"]).output().unwrap());
+    assert_eq!(
+        git(
+            &root.0.join("wt"),
+            &["status", "--porcelain", "--", "tracked"]
+        )
+        .stdout,
+        b" M tracked\n"
+    );
+}
+
+#[test]
+fn interrupted_removal_waits_for_foreign_paths_then_archives_the_original_index() {
+    let root = fixture();
+    let w = report(&root, &["add", "-b", "feature", "../wt"]);
+    let id = w["workspace_id"].as_str().unwrap();
+    let wt = path_in(&w, "path");
+    let admin = path_in(&w, "git_admin_dir");
+    let index = git(&wt, &["ls-files", "--stage", "-z"]).stdout;
+    let archived_registration = root
+        .0
+        .join("repo/.git/cowtree/retained")
+        .join(id)
+        .join("registration");
+    let archived_files = root.0.join(format!(".cowtree-retained-{id}"));
+
+    // Between removal intent and the final Git verification, let a second
+    // directory occupy the admin archive. The worktree rename succeeds; the
+    // admin rename fails. Both journal files come from the actual CLI.
+    let wrappers = root.0.join("wrappers");
+    fs::create_dir(&wrappers).unwrap();
+    let wrapper = wrappers.join("git");
+    fs::write(
+        &wrapper,
+        br#"#!/bin/sh
+set -e
+if test "$1" = rev-parse && test "$2" = --absolute-git-dir && test -d "${ARCHIVE%/*}"; then
+    mkdir "$ARCHIVE"
+    printf 'foreign owner' > "$ARCHIVE/cowtree-id"
+fi
+PATH=$ORIGINAL_PATH
+export PATH
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let original = env::var_os("PATH").unwrap();
+    let path =
+        env::join_paths(std::iter::once(wrappers).chain(env::split_paths(&original))).unwrap();
+    let interrupted = cli(&root, &["remove", "../wt"])
+        .env("PATH", path)
+        .env("ORIGINAL_PATH", original)
+        .env("ARCHIVE", &archived_registration)
+        .output()
+        .unwrap();
+    assert!(!interrupted.status.success(), "{interrupted:?}");
+    assert!(!wt.exists(), "{interrupted:?}");
+    assert_eq!(
+        fs::read(archived_files.join("tracked")).unwrap(),
+        b"committed"
+    );
+    assert_eq!(fs::read(admin.join("cowtree-id")).unwrap(), id.as_bytes());
+    assert_eq!(report(&root, &["status"])[0]["lifecycle"], "removing");
+    refused(&root, &["repair"], "retained registration owner changed");
+    let foreign = root.0.join("foreign-registration");
+    fs::rename(&archived_registration, &foreign).unwrap();
+    fs::create_dir(&wt).unwrap();
+    fs::write(wt.join("new-owner"), b"reused path").unwrap();
+    refused(&root, &["repair"], "CWT_RECOVERY_REQUIRED");
+    assert_eq!(fs::read(wt.join("new-owner")).unwrap(), b"reused path");
+    assert!(admin.join("index").is_file());
+    fs::rename(&wt, root.0.join("moved-aside")).unwrap();
+    for _ in 0..2 {
+        report(&root, &["repair"]);
+        assert!(report(&root, &["status"]).as_array().unwrap().is_empty());
+    }
+    assert!(!admin.exists());
+    assert_eq!(
+        fs::read(foreign.join("cowtree-id")).unwrap(),
+        b"foreign owner"
+    );
+    assert_eq!(
+        fs::read(archived_registration.join("cowtree-id")).unwrap(),
+        id.as_bytes()
+    );
+    let archived_index = ok(Command::new("git")
+        .current_dir(root.0.join("repo"))
+        .env("GIT_INDEX_FILE", archived_registration.join("index"))
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .unwrap());
+    assert_eq!(archived_index.stdout, index);
+    git(
+        &root.0.join("repo"),
+        &["show-ref", "--verify", "refs/heads/feature"],
+    );
+}
