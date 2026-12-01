@@ -215,4 +215,15 @@ pub(super) fn emit(value: &serde_json::Value) {
     );
 }
 
-pub(crate) use overlay::{registered_upper, repair_registered};
+pub(crate) use add::{
+    materialize_registered, materialize_with_dependencies, registered_backend,
+    registered_backend_for,
+};
+pub(crate) use overlay::{
+    deactivate_registered, healthy_registered, registered_upper, repair_registered,
+};
+pub(crate) fn resolved_target(path: &Path) -> anyhow::Result<PathBuf> {
+    Ok(repo::lexical_normalize(&repo::resolved_path(path)?))
+}
+pub(crate) use cow::verify_source;
+pub(crate) use launch::run_to_completion;

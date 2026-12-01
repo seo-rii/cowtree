@@ -452,7 +452,7 @@ extern "C" fn child_changed(_: c_int) {}
 /// Ctrl-C and Ctrl-\ reach the child through the terminal's process group, so
 /// this process ignores SIGINT and SIGQUIT and leaves the outcome to the child.
 /// SIGTERM and SIGHUP sent to this process alone are forwarded to the child.
-fn run_to_completion(command: &mut Command) -> io::Result<ExitStatus> {
+pub(crate) fn run_to_completion(command: &mut Command) -> io::Result<ExitStatus> {
     let mut handled = SigSet([0; 16]);
     let mut waiting = SigSet([0; 16]);
     // SAFETY: both sets are owned, writable and large enough for a `sigset_t`,

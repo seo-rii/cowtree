@@ -57,9 +57,12 @@
 //! ```
 
 mod commands;
+pub mod engine;
 pub mod environment;
-pub(crate) mod journal;
+pub mod git_compat;
 pub mod git_runner;
+pub(crate) mod journal;
+mod project;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
