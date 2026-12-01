@@ -57,6 +57,7 @@
 //! ```
 
 mod commands;
+pub(crate) mod journal;
 pub mod git_runner;
 
 use anyhow::Result;

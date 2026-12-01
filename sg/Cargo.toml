@@ -24,6 +24,9 @@ name = "sg"
 path = "src/bin/sg.rs"
 
 [dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
 clap.workspace        = true
 serde_json.workspace  = true
 anyhow.workspace      = true
