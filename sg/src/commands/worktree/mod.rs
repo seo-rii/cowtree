@@ -9,6 +9,7 @@ use clap::Args;
 use std::path::{Path, PathBuf};
 
 mod add;
+pub(crate) mod checkout_hook;
 mod cow;
 mod doctor;
 mod hook;

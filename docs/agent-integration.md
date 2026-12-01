@@ -177,9 +177,8 @@ empty stdout on a nonzero exit is the documented shape, not a malformed
 response. `run` is the exception to the whole contract: it streams the child's
 output, rejects `--json`, and exits with the child's own status, or one of
 the codes in [its exit table](reference.md#run-locks-and-recovery).
-Like `system(3)`, `simgit run` ignores SIGINT and SIGQUIT sent to its pid
-alone, so stop it with SIGTERM or SIGHUP, which it forwards to the child, or
-signal its process group; see
+`simgit run` forwards SIGINT, SIGQUIT, SIGTERM and SIGHUP addressed to its
+PID to the child. For foreground process groups see
 [Run locks and recovery](reference.md#run-locks-and-recovery).
 
 A tool that classifies simgit invocations before they run — an approval gate or

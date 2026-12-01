@@ -14,6 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn add_path(argv: &[OsString]) -> Option<PathBuf> {
+    add_operands(argv).map(|(path, _)| PathBuf::from(path))
+}
+
+/// Git decides implicit branches. An explicit start point, or HEAD for a
+/// detached/new-branch request, can be checked before registering the path.
+pub(crate) fn add_operands(argv: &[OsString]) -> Option<(&OsStr, Option<&OsStr>)> {
+    let mut head_default = false;
     let mut positional = Vec::new();
     let mut options = true;
     let mut args = argv.iter();
@@ -22,8 +29,9 @@ pub fn add_path(argv: &[OsString]) -> Option<PathBuf> {
             b"--" if options => options = false,
             b"-b" if options => {
                 args.next()?;
+                head_default = true;
             }
-            b"--detach" | b"-d" if options => {}
+            b"--detach" | b"-d" if options => head_default = true,
             value if options && value.starts_with(b"-") => return None,
             _ => positional.push(arg),
         }
@@ -31,7 +39,11 @@ pub fn add_path(argv: &[OsString]) -> Option<PathBuf> {
     if !(1..=2).contains(&positional.len()) || positional[0].is_empty() {
         return None;
     }
-    Some(PathBuf::from(positional[0]))
+    let start = positional
+        .get(1)
+        .map(|s| s.as_os_str())
+        .or_else(|| head_default.then(|| OsStr::new("HEAD")));
+    Some((positional[0], start))
 }
 
 struct Invocation {
@@ -233,6 +245,29 @@ fn mutating_target(
     Ok(None)
 }
 
+fn prune_preview(args: &[OsString]) -> bool {
+    let mut dry_run = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" {
+            break;
+        }
+        if bytes.starts_with(b"--") {
+            if b"--dry-run".starts_with(bytes) {
+                dry_run = true;
+            } else if b"--no-dry-run".starts_with(bytes) {
+                dry_run = false;
+            } else if b"--expire".starts_with(bytes) {
+                iter.next();
+            }
+        } else if let Some(short) = bytes.strip_prefix(b"-") {
+            dry_run |= short.contains(&b'n');
+        }
+    }
+    dry_run
+}
+
 pub fn dispatch(args: &[OsString]) -> Result<i32> {
     let git = GitRunner::locate()?;
     let cwd = env::current_dir()?;
@@ -244,6 +279,13 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
     let Some(subcommand) = args.get(call.command) else {
         return pass();
     };
+    if subcommand == "worktree"
+        && args[call.command + 1..]
+            .split_first()
+            .is_some_and(|(verb, rest)| verb == "prune" && prune_preview(rest))
+    {
+        return pass();
+    }
     let mutation = args[call.command..].windows(2).any(|pair| {
         pair[0] == "worktree"
             && matches!(

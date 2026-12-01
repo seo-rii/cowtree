@@ -43,12 +43,18 @@ original.
 | `git worktree remove PATH` | Checks management state, lease, user lock, and user data. For a managed removal, stderr names the retained files and registration. |
 | `git worktree lock [--reason REASON] PATH`, `git worktree unlock PATH` | Records or clears a managed user lock. The manager's Git lock continues to protect its registration. |
 | `git worktree move PATH NEWPATH`, forced remove | Restricts operations on managed targets. Use `cowtree eject PATH` to take over the checkout with native Git. |
-| `git worktree prune`, `git worktree repair` | Prune reconciles the repository first. Repair runs Git's repair first, then reconciles. |
+| `git worktree prune`, `git worktree repair` | Prune reconciles before changing registrations. Dry-run previews run directly in Git. Repair runs Git's repair first, then reconciles. |
 
 An enabled source-only repository uses Git readiness. With the Bun/SvelteKit
 preset, the shim waits for environment preparation. Use `cowtree add --git-only`
 when the caller wants Git readiness explicitly. Use `cowtree status --json`
 for the workspace ID, readiness and backend.
+
+Checkout hooks are discovered from the invoking checkout and run in the new
+worktree. Hook children can invoke Git in another repository with `git -C`.
+The linked worktree records `ORIG_HEAD` before hooks run. Cowtree uses the
+native checkout for active object replacements. Automatic backend selection
+also checks that overlay can represent the requested path and tracked names.
 
 Repeated `-C`, `-c` and `--config-env` global options are supported. Repository
 selectors such as `--git-dir`, `--work-tree`, `--namespace`, `--bare` and

@@ -30,7 +30,7 @@ fn helper_available() -> bool {
             .unwrap_or(false)
 }
 
-fn representable(path: &Path) -> bool {
+pub(super) fn representable(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|s| !s.contains([',', ':', '\\', '\n', '\r']))
 }

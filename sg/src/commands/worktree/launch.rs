@@ -2,7 +2,7 @@
 
 use super::add::{
     check_creation_args, create_worktree, refuse_occupied, refuse_sparse_overlay,
-    select_populate_mode, CreatedWorktree,
+    select_checkout_mode, CreatedWorktree,
 };
 use super::locks::held_by_live_simgit;
 use super::locks::{ensure_unlocked, refuse_unfinished, BranchClaim, WorktreeLock};
@@ -220,7 +220,13 @@ fn reattach(
         nearest_existing_directory(target.parent().context("worktree path has no parent")?)?;
     refuse_sparse_overlay(
         &args.sparse,
-        select_populate_mode(repo, &probe, args.require_cow)?,
+        select_checkout_mode(
+            repo,
+            &target,
+            &probe,
+            entry.head.as_deref().map(AsRef::as_ref),
+            args.require_cow,
+        )?,
     )?;
     drop_deleted_registration(repo, entry, "then run again", caller).with_context(refused)?;
     // The marker and cone went with the registration and are not restored on a
@@ -411,7 +417,6 @@ const SIG_BLOCK: c_int = 1;
 const SIG_SETMASK: c_int = 2;
 #[cfg(not(target_os = "linux"))]
 const SIG_SETMASK: c_int = 3;
-const SIG_IGN: usize = 1;
 
 /// Room for a `sigset_t`, which is 4 bytes on macOS and 128 on Linux. Only
 /// libc's own functions read or write it.
@@ -430,7 +435,7 @@ extern "C" {
 /// The pid of the child `run_to_completion` waits for, read by `forward`.
 static CHILD: AtomicI32 = AtomicI32::new(0);
 
-/// Pass SIGTERM or SIGHUP on to the child. Async-signal-safe: it only loads an
+/// Pass a launcher-directed signal on to the child. Async-signal-safe: it only loads an
 /// atomic and calls `kill`. Any errno `kill` sets is never read, because this
 /// runs only inside `sigsuspend`.
 extern "C" fn forward(signum: c_int) {
@@ -439,6 +444,20 @@ extern "C" fn forward(signum: c_int) {
         // SAFETY: `kill` takes two integers and dereferences nothing.
         unsafe { kill(pid, signum) };
     }
+}
+
+/// The Linux tty line discipline already delivers keyboard interrupts to
+/// every member of the foreground process group. A signal from a supervisor
+/// targeting our PID still needs forwarding.
+extern "C" fn interrupt(signum: c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: SA_SIGINFO supplies this pointer for the duration of the handler.
+    if !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL {
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = info;
+    forward(signum);
 }
 
 /// Wakes `sigsuspend` when the child changes state; the loop checks which.
@@ -452,9 +471,7 @@ extern "C" fn child_changed(_: c_int) {}
 /// process-global and stays until exit, and it relies on there being no other
 /// threads that could take these signals outside `sigsuspend`.
 ///
-/// Ctrl-C and Ctrl-\ reach the child through the terminal's process group, so
-/// this process ignores SIGINT and SIGQUIT and leaves the outcome to the child.
-/// SIGTERM and SIGHUP sent to this process alone are forwarded to the child.
+/// Directed termination and interrupt signals are forwarded to the child.
 pub(crate) fn run_to_completion(command: &mut Command) -> io::Result<ExitStatus> {
     let mut handled = SigSet([0; 16]);
     let mut waiting = SigSet([0; 16]);
@@ -488,11 +505,18 @@ pub(crate) fn run_to_completion(command: &mut Command) -> io::Result<ExitStatus>
     }
     let mut child = command.spawn()?;
     CHILD.store(child.id() as i32, Ordering::SeqCst);
-    // SAFETY: the handlers are `extern "C" fn(c_int)` that only touch an
-    // atomic and call `kill`; `SIG_IGN` is a reserved value, not a pointer.
+    // SAFETY: these handlers only read the signal information, load an atomic
+    // and call kill. SA_SIGINFO selects the three-argument handler signature.
     unsafe {
-        signal(SIGINT, SIG_IGN);
-        signal(SIGQUIT, SIG_IGN);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_SIGINFO;
+        action.sa_sigaction = interrupt as *const () as usize;
+        for sig in [SIGINT, SIGQUIT] {
+            if libc::sigaction(sig, &action, null_mut()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         signal(SIGTERM, forward as extern "C" fn(c_int) as usize);
         signal(SIGHUP, forward as extern "C" fn(c_int) as usize);
         signal(SIGCHLD, child_changed as extern "C" fn(c_int) as usize);

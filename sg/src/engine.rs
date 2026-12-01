@@ -53,6 +53,8 @@ pub struct WorkspaceHandle {
     pub path: PathBuf,
     #[serde(with = "journal::path")]
     pub git_admin_dir: PathBuf,
+    #[serde(default, with = "journal::path", skip_serializing_if = "empty_path")]
+    pub hook_invocation_cwd: PathBuf,
     pub backend: String,
     pub lifecycle: String,
     pub git_readiness: String,
@@ -70,6 +72,10 @@ pub struct WorkspaceHandle {
     pub degraded_reason: Option<String>,
     pub environment_requested: bool,
     pub head_at_creation: Option<String>,
+}
+
+fn empty_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
 }
 
 pub trait EventSink {
@@ -411,6 +417,7 @@ pub fn plan_create(c: &GitContext, request: CreateRequest) -> Result<CreatePlan>
                 &c.cwd,
                 &destination,
                 backend_request.as_deref().unwrap_or("auto"),
+                git_compat::add_operands(&request.args).and_then(|(_, start)| start),
             )?
         } else {
             ensure!(
@@ -458,6 +465,7 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
         repo_id,
         path,
         git_admin_dir: PathBuf::new(),
+        hook_invocation_cwd: c.cwd.clone(),
         backend: plan.backend,
         lifecycle: String::new(),
         git_readiness: "pending".into(),
@@ -612,6 +620,19 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
         w.source_snapshot = fs::read_to_string(w.git_admin_dir.join("cowtree-source"))
             .ok()
             .map(|s| s.trim_end().to_owned());
+        // Native worktree add completes checkout with reset, which records
+        // the previous (already registered) HEAD before invoking user hooks.
+        success(
+            c.at(&w.path)
+                .args([
+                    "update-ref",
+                    "ORIG_HEAD",
+                    w.head_at_creation
+                        .as_deref()
+                        .context("missing checkout HEAD")?,
+                ])
+                .status()?,
+        )?;
         w.git_readiness = "materialized".into();
         stage(c, w, "git_ready", events)?;
     }
@@ -619,24 +640,28 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
         .head_at_creation
         .clone()
         .context("missing checkout HEAD")?;
+    // Before this field was recorded, the hook looked up its settings from
+    // the registered destination. Preserve that behavior for older intents.
+    let invoking = if empty_path(&w.hook_invocation_cwd) {
+        w.path.clone()
+    } else {
+        w.hook_invocation_cwd.clone()
+    };
+    if invoking != c.cwd {
+        ensure!(
+            invoking.is_absolute()
+                && GitContext::from_runner(c.git.clone(), &invoking, &[])
+                    .is_ok_and(|origin| origin.common_dir == c.common_dir),
+            "CWT_RECOVERY_REQUIRED original checkout for the hook is unavailable at {}",
+            invoking.display()
+        );
+    }
     stage(c, w, "hook_started", events)?;
-    let status = c
-        .at(&w.path)
-        .args([
-            "hook",
-            "run",
-            "--ignore-missing",
-            "post-checkout",
-            "--",
-            &"0".repeat(head.len()),
-            &head,
-            "1",
-        ])
-        .status()?;
-    if !status.success() {
+    let status = worktree::checkout_hook::run(&c.git, &invoking, &w.path, &head)?;
+    if status != 0 {
         w.git_readiness = "hook_failed".into();
         stage(c, w, "hook_failed", events)?;
-        return Err(GitExit(code(status))).with_context(|| {
+        return Err(GitExit(status)).with_context(|| {
             format!(
                 "post-checkout failed; worktree retained at {}",
                 w.path.display()

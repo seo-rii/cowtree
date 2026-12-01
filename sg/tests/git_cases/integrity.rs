@@ -1,0 +1,241 @@
+use super::*;
+use std::time::{Duration, Instant};
+
+#[test]
+fn checkout_hook_uses_the_target_cwd_and_git_command_configuration() {
+    let f = Fixture::new();
+    f.configure();
+    let sub = f.repo.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let other = f.root.join("other");
+    f.git([OsStr::new("init"), OsStr::new("-q"), other.as_os_str()]);
+    fs::create_dir_all(f.repo.join(".git/hooks")).unwrap();
+    let hook = f.repo.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        b"#!/bin/sh\nset -eu\ntest \"$GIT_PREFIX\" = sub/\ntest -z \"${GIT_DIR+x}\"\ntest -z \"${GIT_WORK_TREE+x}\"\ngit -C \"$OTHER\" config --local test.checkout \"$(git config test.profile)\"\nprintf '%s\\n' \"$2\" >> seen\n",
+    ).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    for (i, mut git) in [f.cmd(&f.original), f.shim()].into_iter().enumerate() {
+        let target = f.root.join(format!("target-{i}"));
+        let value = format!("checkout '{i}' ! ");
+        ok(git
+            .current_dir(&sub)
+            .env("OTHER", &other)
+            .env("PROFILE", &value)
+            .args([
+                "-c",
+                "test.unrelated=true",
+                "--config-env=test.profile=PROFILE",
+                "worktree",
+                "add",
+                "--detach",
+            ])
+            .arg(&target)
+            .arg("HEAD"));
+        assert_eq!(
+            fs::read(target.join("seen")).unwrap(),
+            f.git(["rev-parse", "HEAD"]).stdout
+        );
+        assert_eq!(
+            ok(f.cmd(&f.original)
+                .current_dir(&other)
+                .args(["config", "--local", "test.checkout"]))
+            .stdout,
+            format!("{value}\n").as_bytes()
+        );
+        assert_eq!(
+            f.cmd(&f.original)
+                .args(["config", "--local", "test.checkout"])
+                .status()
+                .unwrap()
+                .code(),
+            Some(1)
+        );
+        let orig = ok(f.cmd(&f.original).current_dir(&target).args([
+            "rev-parse",
+            "--verify",
+            "ORIG_HEAD",
+        ]));
+        assert_eq!(orig.stdout, f.git(["rev-parse", "HEAD"]).stdout);
+    }
+}
+
+#[test]
+fn explicit_managed_path_must_match_the_requested_branch() {
+    let f = Fixture::new();
+    f.configure();
+    for branch in ["alpha", "beta"] {
+        ok(f.shim()
+            .args(["worktree", "add", "-b", branch])
+            .arg(f.root.join(branch)));
+    }
+    let invoke = |branch: &str| {
+        f.cmd(env!("CARGO_BIN_EXE_simgit"))
+            .args([
+                "run",
+                branch,
+                "--path",
+                "../beta",
+                "--",
+                "git",
+                "branch",
+                "--show-current",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(!invoke("alpha").status.success());
+    let child = invoke("beta");
+    assert!(child.status.success(), "{child:?}");
+    assert_eq!(child.stdout, b"beta\n");
+}
+
+#[test]
+fn managed_run_forwards_sigint_sent_to_its_pid() {
+    let f = Fixture::new();
+    f.configure();
+    ok(f.shim().args(["worktree", "add", "--detach", "../work"]));
+    let marker = f.root.join("work/started");
+    let mut run = f.cmd(env!("CARGO_BIN_EXE_cowtree")).args([
+        "run", "../work","--", "sh", "-c",
+        "trap 'exit 43' INT; touch started; i=0; while [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; exit 3",
+    ]).spawn().unwrap();
+    let start = Instant::now();
+    while !marker.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10) && run.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: the child PID belongs to the unreaped launcher.
+    assert_eq!(unsafe { libc::kill(run.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(run.wait().unwrap().code(), Some(43));
+}
+
+#[test]
+fn post_checkout_matches_native_for_configured_hooks_and_shebangless_files() {
+    let f = Fixture::new();
+    f.configure();
+    fs::create_dir_all(f.repo.join(".git/hooks")).unwrap();
+    let file = f.repo.join(".git/hooks/post-checkout");
+    fs::write(&file, b"printf 'file\\n' >> hook-order\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let program = f.root.join("configured");
+    fs::write(&program, b"#!/bin/sh\nset -eu\ntest -z \"${GIT_DIR+x}\"\nprintf '%s:%s:%s\\n' \"$1\" \"$2\" \"$4\" >> hook-order\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["first", "disabled", "last"] {
+        f.git(["config", &format!("hook.{name}.event"), "post-checkout"]);
+        f.git([
+            "config",
+            &format!("hook.{name}.command"),
+            &format!("'{}' {name}", program.display()),
+        ]);
+    }
+    f.git(["config", "hook.disabled.enabled", "false"]);
+    for (num, git) in [&f.original, &f.root.join("bin/git")].iter().enumerate() {
+        ok(f.cmd(git)
+            .args(["worktree", "add", "--detach"])
+            .arg(f.root.join(format!("hooks{num}"))));
+    }
+    let native = fs::read(f.root.join("hooks0/hook-order")).unwrap();
+    let managed = fs::read(f.root.join("hooks1/hook-order")).unwrap();
+    assert_eq!(managed, native);
+    assert!(native.ends_with(b"file\n"));
+    let supports = f
+        .cmd(&f.original)
+        .args(["hook", "list", "post-checkout"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if supports {
+        assert_eq!(
+            String::from_utf8(native)
+                .unwrap()
+                .lines()
+                .map(|l| l.split(':').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", "last", "file"]
+        );
+    }
+}
+
+#[test]
+fn interrupt_before_hook_in_subdirectory() {
+    use simgit_cli::engine::{
+        self, CreateRequest, EventSink, GitContext, ReadyLevel, WorkspaceHandle,
+    };
+    let Some(target) = std::env::var_os("COWTREE_TEST_INTERRUPTED_HOOK_TARGET") else {
+        return;
+    };
+    struct Stop;
+    impl EventSink for Stop {
+        fn transition(&self, w: &WorkspaceHandle) {
+            if w.lifecycle == "git_ready" {
+                std::process::exit(71);
+            }
+        }
+    }
+    let ctx = GitContext::discover(&std::env::current_dir().unwrap()).unwrap();
+    let plan = engine::plan_create(
+        &ctx,
+        CreateRequest {
+            path: PathBuf::from(&target),
+            args: vec!["--detach".into(), target, "HEAD".into()],
+            level: ReadyLevel::Git,
+        },
+    )
+    .unwrap();
+    engine::apply_create(plan, &Stop).unwrap();
+    panic!("creation never reached git_ready");
+}
+
+#[test]
+fn replay_uses_the_original_hook_context_and_preserves_a_foreign_checkout() {
+    let f = Fixture::new();
+    f.configure();
+    let origin = f.repo.join("original-subdirectory");
+    let target = f.root.join("dest");
+    fs::create_dir(&origin).unwrap();
+    f.git(["config", "core.hooksPath", "local-hooks"]);
+    let hooks = f.repo.join("local-hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(
+        &hook,
+        b"#!/bin/sh\nprintf '%s\\n' \"$GIT_PREFIX\" >> replayed\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let interrupted = f
+        .cmd(std::env::current_exe().unwrap())
+        .current_dir(&origin)
+        .arg("--exact")
+        .arg("integrity::interrupt_before_hook_in_subdirectory")
+        .env("COWTREE_TEST_INTERRUPTED_HOOK_TARGET", &target)
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .env("SIMGIT_POPULATE", "checkout")
+        .output()
+        .unwrap();
+    assert_eq!(interrupted.status.code(), Some(71), "{interrupted:?}");
+    let parked = f.repo.join("parked");
+    fs::rename(&origin, &parked).unwrap();
+    f.git([OsStr::new("init"), OsStr::new("-q"), origin.as_os_str()]);
+    let repair = || {
+        f.cmd(env!("CARGO_BIN_EXE_cowtree"))
+            .arg("repair")
+            .output()
+            .unwrap()
+    };
+    let refused = repair();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("original checkout for the hook"));
+    assert!(!target.join("replayed").exists());
+    fs::rename(&origin, f.root.join("foreign")).unwrap();
+    fs::rename(&parked, &origin).unwrap();
+    let out = repair();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read(target.join("replayed")).unwrap(),
+        b"original-subdirectory/\n"
+    );
+}

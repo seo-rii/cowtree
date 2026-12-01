@@ -14,6 +14,7 @@ fn canonical_round_trip(handle: &WorkspaceHandle) {
     for (before, after) in [
         (&handle.path, &second.path),
         (&handle.git_admin_dir, &second.git_admin_dir),
+        (&handle.hook_invocation_cwd, &second.hook_invocation_cwd),
     ] {
         let bytes = before.as_os_str().as_bytes();
         assert!(!bytes.contains(&0));
@@ -30,7 +31,10 @@ fuzz_target!(|input: &[u8]| {
         if let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(input) {
             let canonical = serde_json::to_value(&handle).unwrap();
             for (name, value) in fields {
-                if name != "path" && name != "git_admin_dir" {
+                if !matches!(
+                    name.as_str(),
+                    "path" | "git_admin_dir" | "hook_invocation_cwd"
+                ) {
                     if let Some(stored) = canonical.get(&name) {
                         assert_eq!(&value, stored);
                     }
@@ -42,10 +46,10 @@ fuzz_target!(|input: &[u8]| {
     // Reach the path codec on every iteration, even if raw JSON is malformed.
     // Prefix bytes independently choose the path field, representation and counter.
     let (&selector, payload) = input.split_first().unwrap_or((&0, &[]));
-    let field = if selector & 1 == 0 {
-        "path"
-    } else {
-        "git_admin_dir"
+    let field = match (selector >> 4) % 3 {
+        0 => "path",
+        1 => "git_admin_dir",
+        _ => "hook_invocation_cwd",
     };
     let split = payload.len().min(8);
     let (counter, path) = payload.split_at(split);
@@ -68,10 +72,10 @@ fuzz_target!(|input: &[u8]| {
         return;
     };
     let handle = parsed.unwrap();
-    let decoded = if field == "path" {
-        &handle.path
-    } else {
-        &handle.git_admin_dir
+    let decoded = match field {
+        "path" => &handle.path,
+        "git_admin_dir" => &handle.git_admin_dir,
+        _ => &handle.hook_invocation_cwd,
     };
     assert_eq!(decoded.as_os_str().as_bytes(), bytes);
     assert_eq!(handle.generation, generation);
@@ -81,6 +85,10 @@ fuzz_target!(|input: &[u8]| {
         Ok(name) => json!(name),
         Err(_) => json!(bytes),
     };
-    assert_eq!(canonical[field], expected_wire);
+    if field == "hook_invocation_cwd" && bytes.is_empty() {
+        assert!(canonical.get(field).is_none());
+    } else {
+        assert_eq!(canonical[field], expected_wire);
+    }
     canonical_round_trip(&handle);
 });

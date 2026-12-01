@@ -257,6 +257,21 @@ fn is_published(final_dir: &Path) -> bool {
 /// An arbitrary filter can read its cwd, the network or the clock. Native Git
 /// also owns sparse indexes and conditional includes evaluated for this path.
 pub(super) fn recipe_cacheable(repo: &RepoContext) -> Result<bool> {
+    // Files hydrated through a replacement blob can have different bytes
+    // from the object ID stored in the index. Let Git create its matching
+    // working tree and stat data in a single checkout.
+    let namespace =
+        std::env::var_os("GIT_REPLACE_REF_BASE").unwrap_or_else(|| "refs/replace/".into());
+    let replacements = git_command_at(&repo.top_level)?
+        .args(["for-each-ref", "--count=1", "--format=%(objectname)", "--"])
+        .arg(namespace)
+        .output()?;
+    if !replacements.status.success() {
+        return Err(git_failure("inspect replacement refs", &replacements));
+    }
+    if !replacements.stdout.is_empty() {
+        return Ok(false);
+    }
     let config = git_output_at(&repo.top_level, ["config", "-z", "--name-only", "--list"])?;
     if !config.status.success() {
         return Err(git_failure("read checkout configuration", &config));
@@ -297,7 +312,14 @@ fn recipe_key(repo: &RepoContext, commit: &str) -> Result<String> {
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
     };
-    field(b"simgit-source-v2");
+    // A child reads its inherited mask without changing this process's mask
+    // while sibling threads may be creating files.
+    let mask = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask"])
+        .output()?;
+    anyhow::ensure!(mask.status.success(), "could not read checkout umask");
+    field(b"simgit-source-v3");
+    field(&mask.stdout);
     field(repo.common_git_dir.as_os_str().as_encoded_bytes());
     field(std::env::consts::OS.as_bytes());
     field(commit.as_bytes());
@@ -546,12 +568,13 @@ fn materialize_baseline(repo: &RepoContext, commit: &str, destination: &Path) ->
         .parent()
         .context("baseline destination has no parent")?
         .join("index");
-    let mut read_tree = git_command_at(&repo.main_worktree)?;
+    let admin = super::registry::worktree_admin_dir(&repo.top_level)?;
+    let mut read_tree = git_command_at(&repo.top_level)?;
     read_tree
-        .current_dir(&repo.main_worktree)
         .env("GIT_INDEX_FILE", &index)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .arg("--git-dir")
-        .arg(&repo.common_git_dir)
+        .arg(&admin)
         .args(["read-tree", commit]);
     run_command(&mut read_tree, "initialize baseline index")?;
 
@@ -559,12 +582,12 @@ fn materialize_baseline(repo: &RepoContext, commit: &str, destination: &Path) ->
     // cloned from this tree can then adopt that index and skip Git's initial
     // full rescan; see `populate_cow_worktree`. The index is published with
     // the tree and shares its lifetime.
-    let mut checkout = git_command_at(destination)?;
+    let mut checkout = git_command_at(&repo.top_level)?;
     checkout
-        .current_dir(&repo.main_worktree)
         .env("GIT_INDEX_FILE", &index)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .arg("--git-dir")
-        .arg(&repo.common_git_dir)
+        .arg(&admin)
         .arg("--work-tree")
         .arg(destination)
         .args(["checkout-index", "--all", "--force", "-u"]);

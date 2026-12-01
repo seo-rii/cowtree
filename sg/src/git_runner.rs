@@ -175,6 +175,66 @@ impl GitRunner {
         cmd
     }
 
+    /// Carry -c / --config-env into a non-Git hook exactly as command-scope
+    /// Git configuration, while leaving the hook free to discover another repo.
+    pub(crate) fn hook_environment(&self, child: &mut Command) -> Result<()> {
+        if self.config.is_empty() {
+            return Ok(());
+        }
+        let mut parameters = env::var_os("GIT_CONFIG_PARAMETERS")
+            .unwrap_or_default()
+            .into_vec();
+        let mut options = self.config.iter();
+        while let Some(flag) = options.next() {
+            let (pair, indirect) = match flag.as_bytes() {
+                b"-c" => (
+                    options.next().context("missing Git config")?.as_bytes(),
+                    false,
+                ),
+                b"--config-env" => (
+                    options
+                        .next()
+                        .context("missing config environment")?
+                        .as_bytes(),
+                    true,
+                ),
+                other => (
+                    other
+                        .strip_prefix(b"--config-env=")
+                        .context("unknown Git config option")?,
+                    true,
+                ),
+            };
+            let mut value = pair.to_owned();
+            if indirect {
+                let pos = pair
+                    .iter()
+                    .rposition(|&b| b == b'=')
+                    .context("missing Git config environment name")?;
+                value.truncate(pos + 1);
+                value.extend(
+                    env::var_os(OsStr::from_bytes(&pair[pos + 1..]))
+                        .context("missing Git configuration environment variable")?
+                        .as_bytes(),
+                );
+            }
+            if !parameters.is_empty() {
+                parameters.push(b' ');
+            }
+            parameters.push(b'\'');
+            for byte in value {
+                if byte == b'\'' {
+                    parameters.extend_from_slice(b"'\\''");
+                } else {
+                    parameters.push(byte);
+                }
+            }
+            parameters.push(b'\'');
+        }
+        child.env("GIT_CONFIG_PARAMETERS", OsString::from_vec(parameters));
+        Ok(())
+    }
+
     pub(crate) fn configured(mut self, config: Vec<OsString>) -> Self {
         self.config.extend(config);
         self

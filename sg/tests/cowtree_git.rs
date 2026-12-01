@@ -10,6 +10,8 @@ use std::process::{Command, Output};
 
 #[path = "git_cases/differential.rs"]
 mod differential;
+#[path = "git_cases/integrity.rs"]
+mod integrity;
 #[path = "git_cases/recipes.rs"]
 mod recipes;
 
