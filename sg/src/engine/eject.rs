@@ -446,7 +446,8 @@ mod linux {
         let b = CString::new(b.as_os_str().as_bytes())?;
         // SAFETY: renameat2 takes two NUL-terminated paths and does not retain either pointer.
         if unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 a.as_ptr(),
                 libc::AT_FDCWD,
