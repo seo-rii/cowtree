@@ -12,7 +12,7 @@ trap 'rm -rf -- "$stage"' EXIT
 name="cowtree-$(uname -s)-$(uname -m)-$(git describe --always --abbrev=12 --dirty)"
 mkdir -p "$stage/$name"
 install -m755 "$target/release/cowtree" "$stage/$name/cowtree"
-install -m644 LICENSE docs/cowtree.md docs/cowtree-git.md docs/cowtree-environment.md "$stage/$name/"
+install -m644 LICENSE docs/cowtree.md docs/cowtree-git.md docs/cowtree-environment.md docs/cowtree-validation.md docs/cowtree-source-benchmark.md "$stage/$name/"
 file="$out/$name.tar.gz"
 tar -czf "$stage/archive.tar.gz" -C "$stage" "$name"
 mv -- "$stage/archive.tar.gz" "$file"

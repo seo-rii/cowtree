@@ -129,3 +129,6 @@ For native packaging, run `packaging/cowtree/package.sh OUTPUT_DIRECTORY`.
 The archive contains the executable, operator instructions and MIT license.
 Install the executable under a user-controlled PATH. A local package build
 does not publish a release.
+
+The [Linux validation record](cowtree-validation.md) lists exercised recovery
+and filesystem conditions and links to measured development startup times.
