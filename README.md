@@ -1,4 +1,8 @@
-# simgit
+# cowtree
+
+A single-host Linux worktree manager forked from simgit 0.5.0. Cowtree adds journaled Git allocation and recovery, an opt-in Git shim, Bun/SvelteKit preparation, workspace leases and conversion back to ordinary Git worktrees. Install the fork with `cargo install --locked --path sg --bin cowtree`. See the [cowtree operator guide](docs/cowtree.md), [Git integration](docs/cowtree-git.md), and [upstream provenance](docs/upstream.md).
+
+## Upstream simgit
 
 [![crates.io](https://img.shields.io/crates/v/simgit-cli.svg)](https://crates.io/crates/simgit-cli)
 [![CI](https://github.com/abendrothj/simgit/actions/workflows/ci.yml/badge.svg)](https://github.com/abendrothj/simgit/actions/workflows/ci.yml)

@@ -6,10 +6,34 @@ Detailed semantics for the flat command surface
 command actually implements. `simgit` is the canonical executable and `sg` is an
 equivalent alias; examples use `simgit`.
 
+## Fork behavior for source worktrees
+
+Both accelerated backends and the checkout fallback invoke `post-checkout` once
+after populating and checking the index. A hook failure keeps the checkout,
+its branch and files written by the hook. A failure to mark an allocation
+ephemeral also keeps the checkout.
+
+The source snapshot key includes the actual commit, tree, Git version,
+checkout configuration and external attributes. Clone probing verifies write
+isolation. FUSE probing on the destination volume mounts a small tree, writes,
+renames and strictly unmounts it. Conclusive results expire after 15 minutes
+and are specific to the backend, volumes, namespaces and helper identities.
+Configured filters, conditional includes and unsupported sparse recipes use
+Git checkout. An explicitly required accelerated backend returns an error when
+its recipe or probe is unsupported.
+
+Overlay state records the Git link and intended layers before mounting.
+Recovery checks the mount identity and guard and keeps unexpected files in
+an offline directory. Removal reports the retained upper directory; its
+store-side pin protects the original source snapshot during inspection.
+Older live mounts without verifiable runtime identity require manual recovery.
+A user with several Linux mount namespaces must run repair in the namespace
+that owns the workspace.
+
 ## Removal and unlock semantics
 
 `remove` accepts either a path or a branch name, and defaults to the worktree
-containing the current directory. Plain `remove` refuses a dirty worktree; use
+containing the current directory. Plain `remove` preserves ignored files and refuses a dirty worktree. Use
 `--discard-dirty` only with the owner's explicit authority to discard it.
 Deleting a branch that is not merged additionally requires `--delete-unmerged`
 next to `--delete-branch`. `--commit` with an optional `-m <message>` commits
@@ -435,7 +459,7 @@ command, `prune` for its whole pass over the registrations. Removing a live
 worktree does not take it, so an allocation never waits for a large removal.
 Dropping the registration of a worktree whose directory is gone takes it
 exclusively for that one Git command, and so does the last step of an overlay
-teardown, once the overlay's files are deleted.
+teardown, once its mount is detached and its upper directory retained.
 
 Commands launched outside `simgit run` are not tracked. Idle age comes from the
 modification time of the worktree's index, which Git updates when it stages,
@@ -688,3 +712,11 @@ simgit/
 ├── install.sh          checksummed installer for pinned release binaries
 └── docs/               reference, agent integration, benchmark methodology
 ```
+
+## Cowtree-enabled repositories
+
+See the [cowtree operator reference](cowtree.md) for managed Git registration,
+Bun setup, user and manager locks, recovery and eject. With interception
+enabled, a supported `simgit add` returns an opaque cleanup token scoped to
+one allocation and generation. Native simgit sparse and required-CoW requests
+keep their original allocation protocol.

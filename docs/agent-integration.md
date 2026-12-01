@@ -693,3 +693,12 @@ wherever a flag could land:
 
 When a guard cannot resolve one of these, it should require approval rather
 than assume the flag is absent.
+
+## Cowtree-enabled repositories
+
+For the fork's Git-ready and environment-ready contracts, the leased agent
+launcher, and the session-bound Claude event adapter, see the
+[cowtree operator guide](cowtree.md#agent-entry-points). An enabled repository
+can return a generation-bound cleanup token from `simgit add --json`.
+Pass that token unchanged to `simgit remove`. A retired token can never
+retire a later allocation that reused the same directory.
