@@ -851,12 +851,16 @@ mod tests {
         let path = worktree_lock_path(&repo, &target)?;
         let self_pid = std::process::id() as i32;
         let done = AtomicBool::new(false);
+        let (seen, first_read) = std::sync::mpsc::channel();
         let (acquired, (reads, ownerless)) = std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
                 let (mut reads, mut ownerless) = (0, 0);
                 while !done.load(Ordering::Relaxed) {
                     if let Ok(contents) = fs::read_to_string(&path) {
                         reads += 1;
+                        if reads == 1 {
+                            let _ = seen.send(());
+                        }
                         if lock_owner_pid(&contents) != Some(self_pid) {
                             ownerless += 1;
                         }
@@ -864,8 +868,15 @@ mod tests {
                 }
                 (reads, ownerless)
             });
-            let acquired =
-                (0..100).try_for_each(|_| WorktreeLock::acquire(&repo, &target)?.release());
+            // Keep the first acquisition published until the reader is scheduled.
+            // The remaining acquisitions still race observations of publication.
+            let acquired = (0..100).try_for_each(|iteration| {
+                let held = WorktreeLock::acquire(&repo, &target)?;
+                if iteration == 0 {
+                    first_read.recv_timeout(std::time::Duration::from_secs(10))?;
+                }
+                held.release()
+            });
             done.store(true, Ordering::Relaxed);
             (acquired, reader.join().expect("reader thread"))
         });
