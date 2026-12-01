@@ -13,11 +13,12 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import urlopen
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as BrowserError, sync_playwright
 
 
 def exercise(binary, root, custom_out_dir=False):
@@ -119,6 +120,13 @@ def check_dev(target, env, row, creation_started, original_page):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
+    if sys.platform.startswith("linux"):
+        # Adopt children of the Bun launcher so shutdown can wait for Vite and
+        # esbuild to finish writing their caches before the fixture ejects.
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            raise OSError(ctypes.get_errno(), "set child subreaper")
     start = time.monotonic()
     server = subprocess.Popen(["bun", "run", "dev", "--host", "127.0.0.1", "--port", str(port),
                                "--strictPort"], cwd=warm, env=env, start_new_session=True,
@@ -142,9 +150,21 @@ def check_dev(target, env, row, creation_started, original_page):
             page = browser.new_page()
             page.on("pageerror", lambda error: print("Browser error:", error, flush=True))
             page.on("console", lambda message: print("Browser:", message.text, flush=True) if message.type=="error" else None)
-            page.goto(url)
-            page.wait_for_selector("h1:text('first version')")
-            page.wait_for_selector("body[data-mounted=yes]")
+            network_changes = []
+            page.on("requestfailed", lambda request: network_changes.append(request.url)
+                    if request.failure == "net::ERR_NETWORK_CHANGED" and request.url.startswith(url + "/") else None)
+            for attempt in range(2):
+                network_changes.clear()
+                try:
+                    page.goto(url)
+                    page.wait_for_selector("h1:text('first version')")
+                    page.wait_for_selector("body[data-mounted=yes]")
+                    break
+                except BrowserError:
+                    if attempt or not network_changes:
+                        raise
+                    print("Retrying initial hydration after Chromium ERR_NETWORK_CHANGED", file=sys.stderr)
+
             page.evaluate("window.hmrStayedOnPage = true")
             start = time.monotonic()
             (warm / "src/routes/+page.svelte").write_text(original_page.replace("first version","updated version"))
@@ -156,6 +176,17 @@ def check_dev(target, env, row, creation_started, original_page):
         if server.poll() is None:
             os.killpg(server.pid, signal.SIGTERM)
         server.wait(timeout=10)
+        if sys.platform.startswith("linux"):
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    child, _ = os.waitpid(-server.pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if child == 0:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("development server descendants are still running")
+                    time.sleep(.05)
 
 
 if __name__ == "__main__":
@@ -171,8 +202,20 @@ if __name__ == "__main__":
         for name in ("cold", "warm"):
             path = root / name
             if os.path.ismount(path):
-                subprocess.run([binary, "eject", path], check=True, cwd=root / "project",
-                               env={"PATH": os.environ["PATH"], "HOME": str(root / "home")})
+                command = [binary, "eject", path]
+                options = {"cwd": root / "project",
+                           "env": {"PATH": os.environ["PATH"], "HOME": str(root / "home")}}
+                result = subprocess.run(command, stderr=subprocess.PIPE, **options)
+                sys.stderr.buffer.write(result.stderr)
+                retryable = (b"workspace contents changed during eject copy",
+                             b"overlay upper changed during eject copy",
+                             b"Git index changed during eject copy")
+                if (result.returncode and b"CWT_WORKSPACE_BUSY" in result.stderr
+                        and any(reason in result.stderr for reason in retryable)):
+                    print("Retrying eject after its source changed", file=sys.stderr)
+                    subprocess.run(command, check=True, **options)
+                else:
+                    result.check_returncode()
         if (root / "project/.git/cowtree").exists() and any(os.path.ismount(root / n) for n in ("cold", "warm")):
             raise RuntimeError(f"preserving mounted fixture {root}")
         shutil.rmtree(root)
