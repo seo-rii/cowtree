@@ -27,6 +27,48 @@ It verifies picker selection, invalid-number retry, cancellation, detached
 worktree selection, terminal inheritance, and noninteractive rejection.
 The macOS/Linux CI jobs run it after the Rust tests.
 
+## Cowtree differential tests and fuzzing
+
+The regular Rust suite generates eight small Git repositories. For each seed,
+it gives native Git and the installed test shim identical commits and local
+edits. It compares checkout bytes, symlink targets, modes, refs, HEAD, the
+staged index and porcelain output. Removal must preserve the original staged,
+unstaged and untracked data. Use the same Git version when replaying a failing
+decimal seed.
+
+```bash
+COWTREE_GIT_FUZZ_SEED=200 COWTREE_GIT_FUZZ_CASES=128 \
+  cargo test --locked --test cowtree_git generated_checkout_matches_native_git
+COWTREE_GIT_FUZZ_SEED=217 COWTREE_GIT_FUZZ_CASES=1 \
+  cargo test --locked --test cowtree_git generated_checkout_matches_native_git -- --nocapture
+```
+
+`COWTREE_GIT_FUZZ_BACKEND` can require `git-checkout`, `overlay`, or
+`cow-clone`. Each generated case verifies the backend reported by cowtree.
+Without this variable, the host's normal backend selection applies.
+
+The [coverage-guided fuzz targets](fuzz/README.md) exercise Git argument
+handling and workspace manifest decoding under AddressSanitizer. Their seed
+corpora, bounded run commands and failure replay instructions are in that guide.
+
+The environment and recovery suites also run independently.
+
+```bash
+cargo test --locked --test cowtree_lifecycle --test cowtree_env
+cargo test --locked --test cowtree_env real_bun_worktree_isolation -- --ignored
+```
+
+The first command uses an offline Bun fixture for repeatable install failures.
+The second requires Bun and prepares 20 worktrees against a shared snapshot store.
+On a Linux host with user namespaces, a working `/dev/fuse` and
+`fuse-overlayfs` in PATH, exercise foreign mounts, mount namespace visibility
+and recovery of a missing snapshot with the mount recovery harness.
+
+```bash
+cargo build --locked --bin cowtree
+COWTREE="$PWD/target/debug/cowtree" bash tests/cowtree_mount_recovery.sh
+```
+
 ## Manual smoke test
 
 Run this at an interactive terminal: the two picker lines below read a
