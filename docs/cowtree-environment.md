@@ -122,3 +122,10 @@ An earlier release run on the same host measured 7.262 s for native
 environment readiness and 7.589 s for the warm overlay. These individual
 observations do not establish a repeatable speedup or a percentile for a user
 project.
+
+A final rerun after the large-lockfile parser fix measured native readiness,
+first check and first development response at 1.027, 2.942 and 4.947 seconds.
+The warm overlay took 2.068, 4.260 and 6.680 seconds respectively, with a
+100 ms HMR update. Cold overlay took 7.677, 11.097 and 14.390 seconds.
+The change in ordering across runs matters when choosing a backend for a
+particular application and server.
