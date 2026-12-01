@@ -244,6 +244,31 @@ pub(crate) fn save_original(request: Option<&Path>) -> Result<GitRunner> {
     })
 }
 
+// Repository selectors can change what a path means after registration. They
+// are understood for ownership checks but not propagated to another worktree.
+pub(crate) fn foreign_environment() -> bool {
+    [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_QUARANTINE_PATH",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_INTERNAL_SUPER_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_ATTR_SOURCE",
+        "GIT_CONFIG",
+    ]
+    .iter()
+    .any(|key| env::var_os(key).is_some())
+}
+
 #[derive(Clone, Debug)]
 pub struct GitContext {
     pub cwd: PathBuf,
@@ -253,6 +278,8 @@ pub struct GitContext {
 
 impl GitContext {
     pub fn discover(cwd: &Path) -> Result<Self> {
+        ensure!(!foreign_environment(),
+                "managed commands need the worktree's own index and repository; clear Git repository-selection environment overrides or use native Git");
         Self::from_runner(GitRunner::locate()?, cwd, &[])
     }
 
