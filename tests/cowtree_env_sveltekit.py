@@ -20,7 +20,7 @@ from urllib.request import urlopen
 from playwright.sync_api import sync_playwright
 
 
-def exercise(binary, root):
+def exercise(binary, root, custom_out_dir=False):
     project = root / "project"
     project.mkdir()
     home = root / "home"
@@ -53,6 +53,12 @@ def exercise(binary, root):
         "src/app.html": "<html lang='en'><head>%sveltekit.head%</head><body><div>%sveltekit.body%</div></body></html>",
         "src/routes/+page.svelte": "<script>import {onMount} from 'svelte'; onMount(() => document.body.dataset.mounted='yes');</script><h1>first version</h1>",
     }
+    if custom_out_dir:
+        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit"}};'
+        files["tsconfig.json"] = files["tsconfig.json"].replace(".svelte-kit", "custom-kit")
+        files[".gitignore"] += "custom-kit\n"
+        files["src/params/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
+        files["src/routes/[n=count]/+page.svelte"] = "<p>Number</p>"
     for rel, value in files.items():
         path = project / rel
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -88,6 +94,22 @@ def exercise(binary, root):
 
         check_dev(target, env, observations[-1], start, files["src/routes/+page.svelte"])
     assert (root / "cold/src/routes/+page.svelte").read_text() == files["src/routes/+page.svelte"]
+    if custom_out_dir:
+        target = root / "warm"
+        generated = target / "custom-kit/tsconfig.json"
+        assert generated.is_file()
+        generated.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        run(binary, "prepare", target)
+        assert generated.is_file()
+        matcher = target / "src/params/count.ts"
+        matcher.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        failed = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert failed.returncode and b"CWT_ENVIRONMENT_FAILED" in failed.stderr
+        matcher.write_text(files["src/params/count.ts"])
+        run(binary, "prepare", target)
+        run("bun", "run", "check", cwd=target)
     return observations
 
 
@@ -139,11 +161,12 @@ def check_dev(target, env, row, creation_started, original_page):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--custom-out-dir", action="store_true")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="cowtree-kit-"))
     binary = str(args.binary.resolve())
     try:
-        print(json.dumps(exercise(binary, root), indent=2))
+        print(json.dumps(exercise(binary, root, args.custom_out_dir), indent=2))
     finally:
         for name in ("cold", "warm"):
             path = root / name

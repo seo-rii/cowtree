@@ -7,8 +7,10 @@ use anyhow::{bail, ensure, Context, Result};
 use inputs::{load, Inputs};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use uuid::Uuid;
@@ -49,20 +51,7 @@ impl Drop for Temporary {
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {
-    let parent = path.parent().context("missing state parent")?;
-    private_dir(parent)?;
-    let stage = Temporary::create(parent)?;
-    let tmp = stage.0.join("metadata");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(&serde_json::to_vec(value)?)?;
-    file.sync_all()?;
-    fs::rename(tmp, path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    crate::journal::save(path, value)
 }
 
 fn policy(common: &Path) -> PathBuf {
@@ -74,7 +63,22 @@ pub fn enabled(common_dir: &Path) -> bool {
 }
 
 pub fn enable(common_dir: &Path, project: &Path) -> Result<()> {
+    enable_with_paths(common_dir, project, &[])
+}
+
+pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -> Result<()> {
     let input = load(common_dir, project)?;
+    let current = policy(common_dir);
+    let old: Value = if current.try_exists()? {
+        crate::journal::read(&current)?
+    } else {
+        Value::Null
+    };
+    let allowlist = if paths.is_empty() {
+        local_policy(common_dir, &old)?
+    } else {
+        validate_local(common_dir, project, paths)?
+    };
     eprintln!("Bun/SvelteKit preparation permits bun install --frozen-lockfile --backend copyfile and each project's installed svelte-kit sync.");
     for (name, script) in &input.scripts {
         eprintln!("  {name}: {script}");
@@ -83,13 +87,14 @@ pub fn enable(common_dir: &Path, project: &Path) -> Result<()> {
         &policy(common_dir),
         &json!({
             "schema": 1, "adapter": ADAPTER, "authorization": input.authorization,
-            "bun": StoredPath(input.bun), "lock_digest":input.lock_digest, "snapshot_policy": "validated"
+            "bun": StoredPath(input.bun), "lock_digest":input.lock_digest, "snapshot_policy": "validated",
+            "copy_local":allowlist
         }),
     )
 }
 
 fn authorized(common: &Path, project: &Path) -> Result<Inputs> {
-    let input = load(common, project)?;
+    let mut input = load(common, project)?;
     let saved: Value = serde_json::from_slice(
         &fs::read(policy(common)).context("enable the bun-sveltekit preset first")?,
     )?;
@@ -97,6 +102,14 @@ fn authorized(common: &Path, project: &Path) -> Result<Inputs> {
     ensure!(saved["schema"] == 1 && saved["adapter"] == ADAPTER
         && saved["authorization"] == input.authorization && saved_bun.0 == input.bun,
         "Bun executable or authorized install inputs changed; review and run cowtree enable --preset bun-sveltekit");
+    let allowlist = local_policy(common, &saved)?;
+    if !allowlist.is_null() {
+        use sha2::{Digest, Sha256};
+        let mut ready = Sha256::new();
+        tree::field(&mut ready, input.readiness_key.as_bytes());
+        tree::field(&mut ready, &serde_json::to_vec(&allowlist)?);
+        input.readiness_key = crate::journal::hex(&ready.finalize());
+    }
     Ok(input)
 }
 
@@ -111,7 +124,24 @@ pub fn current_key(common_dir: &Path, project: &Path) -> Result<String> {
     })
 }
 
-fn run(mut command: Command, name: &str) -> Result<()> {
+fn inherit_locks(command: &mut Command, locks: &[&File]) {
+    let fds: Vec<_> = locks.iter().map(|file| file.as_raw_fd()).collect();
+    // SAFETY: the callers hold every File through spawn. Only the child
+    // changes its descriptor flags, using the async-signal-safe fcntl.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+fn run(mut command: Command, name: &str, locks: &[&File]) -> Result<()> {
+    inherit_locks(&mut command, locks);
     // Hooks and installs must not contaminate a parent's porcelain/JSON stdout.
     let status = command
         .stdout(Stdio::from(std::io::stderr()))
@@ -124,7 +154,7 @@ fn run(mut command: Command, name: &str) -> Result<()> {
 
 // Hold a cross-repository permit only during the Bun installer process.
 // Crashes release OS file locks. Never hold a repository-wide mutex here.
-fn install(command: Command, name: &str) -> Result<()> {
+fn install(command: Command, name: &str, lease: &File, builder: Option<&File>) -> Result<()> {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -139,7 +169,11 @@ fn install(command: Command, name: &str) -> Result<()> {
     loop {
         for permit in &permits {
             match permit.try_lock() {
-                Ok(()) => return run(command, name),
+                Ok(()) => {
+                    let mut locks = vec![lease, permit];
+                    locks.extend(builder);
+                    return run(command, name, &locks);
+                }
                 Err(std::fs::TryLockError::WouldBlock) => (),
                 Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
             }
@@ -209,6 +243,7 @@ fn prepare_snapshot(
     project: &Path,
     input: &Inputs,
     approved_lock: bool,
+    lease: &File,
 ) -> Result<Option<bool>> {
     let store = common.join("cowtree/snapshots/deps");
     private_dir(&store)?;
@@ -223,7 +258,13 @@ fn prepare_snapshot(
     let snapshot = store.join(&input.key);
     let hit = snapshot.try_exists()?;
     if !hit {
-        let stage = Temporary::create(&store)?;
+        // The builder name and owner marker bind the staging directory to the
+        // per-key lock, which is also inherited by the installer subprocess.
+        let id = Uuid::new_v4();
+        let dir = store.join(format!(".builder-{}-{id}", input.key));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let stage = Temporary(dir);
+        crate::journal::write(&stage.0.join("owner"), id.to_string().as_bytes())?;
         let builder = stage.0.join("project");
         private_dir(&builder)?;
         for (rel, bytes) in &input.files {
@@ -233,7 +274,7 @@ fn prepare_snapshot(
         }
         let mut command = input.install(&builder);
         command.arg("--ignore-scripts");
-        install(command, "frozen snapshot install")?;
+        install(command, "frozen snapshot install", lease, Some(&lock))?;
         if !tree::portable(&builder, input, approved_lock)? {
             eprintln!(
                 "cowtree: dependency lifecycle or native module requires workspace-local install"
@@ -291,15 +332,149 @@ fn prepare_snapshot(
     Ok(Some(hit))
 }
 
+pub(crate) fn gc_staging(common: &Path) -> Result<()> {
+    let store = common.join("cowtree/snapshots/deps");
+    if !store.try_exists()? {
+        return Ok(());
+    }
+    ensure!(
+        store.canonicalize()? == store,
+        "unexpected dependency store path"
+    );
+    for entry in fs::read_dir(&store)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((key, id)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(".builder-"))
+            .and_then(|s| s.split_once('-'))
+        else {
+            continue;
+        };
+        if checked_snapshot(common, key).is_err()
+            || crate::journal::checked_uuid(id).is_err()
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let lock = crate::journal::lock(&store.join(format!("{key}.lock")))?;
+        match lock.try_lock() {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) => continue,
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        let path = entry.path();
+        if !path.try_exists()? {
+            continue;
+        }
+        let marker = path.join("owner");
+        if marker.symlink_metadata().is_ok_and(|m| m.is_file())
+            && fs::read(&marker)? == id.as_bytes()
+        {
+            fs::remove_dir_all(&path)?;
+            File::open(&store)?.sync_all()?;
+        } else if fs::read_dir(&path)?.next().is_none() {
+            // The builder can die between mkdir and publishing its owner.
+            fs::remove_dir(path)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_idle(common: &Path, project: &Path) -> Result<()> {
+    let path = receipt(common, project)?.with_extension("lock");
+    if path.try_exists()? {
+        let file = crate::journal::lock(&path)?;
+        file.try_lock()
+            .context("CWT_WORKSPACE_BUSY environment preparation")?;
+    }
+    Ok(())
+}
+
+/// Verify a generated config in the package, including projects which extend
+/// the Kit config at a custom outDir. Never classify custom directories as
+/// disposable: they can also hold user-managed files.
+fn kit_tsconfig(cwd: &Path) -> Result<PathBuf> {
+    for config in ["tsconfig.json", "jsconfig.json"] {
+        let path = cwd.join(config);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(config) = serde_json_lenient::from_slice::<Value>(&fs::read(path)?) else {
+            continue;
+        };
+        let extends = &config["extends"];
+        let values: Vec<_> = match extends {
+            Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
+            Value::String(s) => vec![s.as_str()],
+            _ => vec![],
+        };
+        for value in values {
+            let Some(rel) = value.strip_prefix("./") else {
+                continue;
+            };
+            let path = Path::new(rel);
+            if !path.ends_with("tsconfig.json") || tree::relative(path).is_err() {
+                continue;
+            }
+            let parent = path.parent().unwrap();
+            if parent.as_os_str().is_empty() || parent.starts_with("node_modules") {
+                continue;
+            }
+            // ambient.d.ts is a companion output of SvelteKit sync.
+            if cwd.join(parent).join("ambient.d.ts").is_file() && cwd.join(path).is_file() {
+                tree::real_parents(cwd, path)?;
+                ensure!(
+                    cwd.join(path).symlink_metadata()?.is_file(),
+                    "unexpected Kit output symlink"
+                );
+                return Ok(path.to_owned());
+            }
+        }
+    }
+    // JavaScript-only projects may have no user tsconfig. Identify the Kit
+    // output by the companion files sync produced. Ignore nested projects
+    // and ambiguity from multiple generated directories.
+    let mut dirs = vec![PathBuf::new()];
+    let mut outputs = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(cwd.join(&dir))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "node_modules" || name == ".git" || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let next = dir.join(name);
+            let child = cwd.join(&next);
+            if child.join("package.json").is_file() {
+                continue;
+            }
+            let tsconfig = child.join("tsconfig.json");
+            if child.join("ambient.d.ts").is_file()
+                && tsconfig.symlink_metadata().is_ok_and(|m| m.is_file())
+            {
+                outputs.push(next.join("tsconfig.json"));
+            } else {
+                dirs.push(next);
+            }
+        }
+    }
+    ensure!(outputs.len() == 1,
+        "cannot identify the generated SvelteKit tsconfig in {}; reference it from the package tsconfig or jsconfig", cwd.display());
+    Ok(outputs.pop().unwrap())
+}
+
 pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let receipt = receipt(common_dir, project)?;
     let lease = crate::journal::lock(&receipt.with_extension("lock"))?;
     lease
         .try_lock()
         .context("CWT_WORKSPACE_BUSY environment preparation")?;
+    let policy: Value = crate::journal::read(&policy(common_dir))?;
+    let allowlist = local_policy(common_dir, &policy)?;
     let mut input = authorized(common_dir, project)?;
-    if common_dir.join("cowtree/copy-local.json").try_exists()? {
-        copy_local(common_dir, project)?;
+    if !allowlist.is_null() {
+        copy_local(common_dir, project, &allowlist)?;
         input = authorized(common_dir, project)?;
     }
     let previous = read_receipt(&receipt)?;
@@ -336,7 +511,6 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     }
     let mut snapshot = None;
     let mut hit = false;
-    let policy: Value = serde_json::from_slice(&fs::read(policy(common_dir))?)?;
     let approved_lock = policy["lock_digest"] == input.lock_digest;
     let mounted = if !receipt.try_exists()? {
         mounted_snapshot(common_dir, &receipt, &input, project)?
@@ -350,7 +524,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
             owned.push(rel);
         }
     } else if input.reusable && fresh_modules {
-        if let Some(warm) = prepare_snapshot(common_dir, project, &input, approved_lock)? {
+        if let Some(warm) = prepare_snapshot(common_dir, project, &input, approved_lock, &lease)? {
             hit = warm;
             snapshot = Some(input.key.clone());
         }
@@ -364,8 +538,9 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         command
             .arg("--cache-dir")
             .arg(receipt.parent().unwrap().join("cowtree-bun-cache"));
-        install(command, "workspace-local frozen install")?;
+        install(command, "workspace-local frozen install", &lease, None)?;
     }
+    let mut kit_configs = Vec::new();
     for kit in &input.kits {
         let cwd = project.join(kit);
         let local = cwd.join("node_modules/.bin/svelte-kit");
@@ -399,12 +574,8 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         );
         let mut command = Command::new(exe);
         command.current_dir(&cwd).arg("sync");
-        run(command, "svelte-kit sync")?;
-        ensure!(
-            cwd.join(".svelte-kit/tsconfig.json").is_file(),
-            "svelte-kit sync did not generate tsconfig.json in {}",
-            cwd.display()
-        );
+        run(command, "svelte-kit sync", &[&lease])?;
+        kit_configs.push(kit.join(kit_tsconfig(&cwd)?));
     }
     let after = authorized(common_dir, project)?;
     if input.readiness_key != after.readiness_key {
@@ -432,20 +603,34 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
             );
         }
     }
-    let required = outputs
+    let required: Vec<_> = outputs
         .iter()
         .filter(|rel| project.join(rel).exists())
-        .cloned()
-        .chain(
-            input
-                .kits
-                .iter()
-                .map(|dir| dir.join(".svelte-kit/tsconfig.json")),
-        )
-        .collect::<Vec<_>>();
+        .collect();
+    // Dev dependencies are part of the development-readiness contract.
+    // Missing optional/platform-specific packages are permitted. A declared
+    // package can resolve from this workspace or any ancestor up to the root.
+    let mut installed = std::collections::BTreeSet::new();
+    for (dir, packages) in &input.direct_packages {
+        for (name, mandatory) in packages {
+            let candidate = dir
+                .ancestors()
+                .map(|base| base.join("node_modules").join(name))
+                .find(|rel| project.join(rel).join("package.json").is_file());
+            if let Some(rel) = candidate {
+                installed.insert(rel);
+            } else {
+                ensure!(
+                    !mandatory,
+                    "required Bun dependency {name} is missing in {}",
+                    project.join(dir).display()
+                );
+            }
+        }
+    }
     write_json(
         &receipt,
-        &json!({"schema":1, "key":input.readiness_key, "roots":roots,"required":required}),
+        &json!({"schema":1,"layout":2, "key":input.readiness_key, "roots":roots,"required":required, "required_files":kit_configs, "packages":installed}),
     )?;
     Ok(EnvironmentReport {
         input_key: input.readiness_key,
@@ -462,22 +647,57 @@ pub(crate) fn tree_digest(path: &Path) -> Result<String> {
 /// an entire node_modules tree.
 pub fn outputs_present(common: &Path, project: &Path) -> Result<bool> {
     let saved = read_receipt(&receipt(common, project)?)?;
-    let Some(required) = saved["required"].as_array() else {
+    if saved["layout"] != 2 {
         return Ok(false);
-    };
-    for value in required {
-        let rel = tree::relative(Path::new(value.as_str().context("invalid output receipt")?))?;
-        tree::real_parents(project, rel)?;
-        if !project.join(rel).try_exists()? {
+    }
+    let root = project.canonicalize()?;
+    for name in ["required", "packages", "required_files"] {
+        let Some(required) = saved[name].as_array() else {
             return Ok(false);
+        };
+        for value in required {
+            let rel = tree::relative(Path::new(value.as_str().context("invalid output receipt")?))?;
+            tree::real_parents(&root, rel)?;
+            let path = root.join(rel);
+            let present = match name {
+                "packages" => {
+                    path.join("package.json").is_file() && path.canonicalize()?.starts_with(&root)
+                }
+                "required_files" => path.symlink_metadata().is_ok_and(|m| m.is_file()),
+                _ => path.symlink_metadata().is_ok_and(|m| m.is_dir()),
+            };
+            if !present {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
 }
 
+pub(crate) fn verify_outputs(common: &Path, project: &Path) -> Result<()> {
+    ensure!(
+        outputs_present(common, project)?,
+        "environment outputs missing at {}",
+        project.display()
+    );
+    let saved = read_receipt(&receipt(common, project)?)?;
+    for (name, expected) in saved["roots"].as_object().unwrap() {
+        let rel = tree::relative(Path::new(name))?;
+        tree::real_parents(project, rel)?;
+        ensure!(
+            tree::digest(&project.join(rel))?
+                == expected.as_str().context("invalid output digest")?,
+            "environment output changed at {}",
+            project.join(rel).display()
+        );
+    }
+    Ok(())
+}
+
 const WRAPPER: &str = r#"#!/bin/sh
+export BUN_INSTALL_CACHE_DIR="$COWTREE_BUN_CACHE"
 case "${1-}" in
-  install|i|add|a|update|remove|rm|uninstall)
+  install|i|ci|add|a|update|remove|rm|uninstall)
     verb=$1
     shift
     for option in "$@"; do
@@ -546,6 +766,13 @@ fn untracked(project: &Path, rel: &Path) -> Result<()> {
 /// Replace the private allowlist only when explicitly requested by the user.
 /// The repository cannot request a source path, an external symlink or a glob.
 pub fn allow_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<()> {
+    let path = policy(common);
+    let mut saved: Value = crate::journal::read(&path)?;
+    saved["copy_local"] = validate_local(common, project, paths)?;
+    write_json(&path, &saved)
+}
+
+fn validate_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<Value> {
     let source = project.canonicalize()?;
     receipt(common, &source)?;
     for path in paths {
@@ -563,18 +790,22 @@ pub fn allow_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<(
         untracked(&source, path)?;
     }
     let paths = paths.iter().cloned().map(StoredPath).collect::<Vec<_>>();
-    write_json(
-        &common.join("cowtree/copy-local.json"),
-        &json!({"schema":1,"source":StoredPath(source),"paths":paths}),
-    )
+    Ok(json!({"schema":1,"source":StoredPath(source),"paths":paths}))
 }
 
-fn copy_local(common: &Path, project: &Path) -> Result<()> {
-    let path = common.join("cowtree/copy-local.json");
-    if !path.try_exists()? {
-        return Ok(());
+fn local_policy(common: &Path, saved: &Value) -> Result<Value> {
+    if let Some(allowlist) = saved.get("copy_local") {
+        return Ok(allowlist.clone());
     }
-    let cfg: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let legacy = common.join("cowtree/copy-local.json");
+    if legacy.try_exists()? {
+        crate::journal::read(&legacy)
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+fn copy_local(common: &Path, project: &Path, cfg: &Value) -> Result<()> {
     ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
     let StoredPath(source) = serde_json::from_value(cfg["source"].clone())?;
     let source = source.as_path();
@@ -659,7 +890,8 @@ pub(crate) fn pin_lower(
     id: &str,
 ) -> Result<Option<(String, PathBuf)>> {
     crate::journal::checked_uuid(id)?;
-    if !enabled(common) || common.join("cowtree/copy-local.json").try_exists()? {
+    if !enabled(common) || !local_policy(common, &crate::journal::read(&policy(common))?)?.is_null()
+    {
         return Ok(None);
     }
     let rev = crate::git_runner::command(origin)?
@@ -705,6 +937,19 @@ pub(crate) fn pin_lower(
     crate::journal::write(&pin, id.as_bytes())?;
     File::open(&snapshot)?.sync_all()?;
     Ok(Some((input.key, snapshot.join("tree"))))
+}
+
+pub(crate) fn pinned_lower(common: &Path, key: &str, id: &str) -> Result<PathBuf> {
+    crate::journal::checked_uuid(id)?;
+    let snapshot = checked_snapshot(common, key)?;
+    let lock = crate::journal::lock(&snapshot.with_extension("lock"))?;
+    lock.lock()?;
+    ensure!(
+        fs::read(snapshot.join("pins").join(id))? == id.as_bytes(),
+        "CWT_RECOVERY_REQUIRED missing workspace dependency pin"
+    );
+    check_seal(&snapshot, key)?;
+    Ok(snapshot.join("tree"))
 }
 
 pub(crate) fn release_lower(common: &Path, key: &str, id: &str) -> Result<()> {

@@ -371,6 +371,7 @@ pub fn gc(c: &GitContext) -> Result<serde_json::Value> {
         }
     }
     let dir = store(c).join("snapshots/deps");
+    environment::gc_staging(&c.common_dir)?;
     let mut removed = Vec::new();
     if !dir.try_exists()? {
         return Ok(serde_json::json!({"removed_snapshots":removed,"retired":retired,"kept":kept}));

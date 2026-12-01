@@ -630,7 +630,7 @@ pub fn deep_check(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             "environment outputs missing at {}",
             w.path.display()
         );
-        environment::disposable_roots(&c.common_dir, &w.path)?;
+        environment::verify_outputs(&c.common_dir, &w.path)?;
     }
     Ok(())
 }

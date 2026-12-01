@@ -19,6 +19,7 @@ pub(super) struct Inputs {
     pub files: BTreeMap<PathBuf, Vec<u8>>,
     pub modules: Vec<PathBuf>,
     pub kits: Vec<PathBuf>,
+    pub direct_packages: BTreeMap<PathBuf, BTreeMap<String, bool>>,
     pub scripts: Vec<(String, String)>,
     pub key: String,
     pub readiness_key: String,
@@ -243,23 +244,11 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
         "tracked dependencies or generated output overlap the managed environment"
     );
 
-    let manifests = files(
-        &project,
-        &[
-            "ls-files",
-            "-co",
-            "--exclude-standard",
-            "-z",
-            "--",
-            ":(glob)**/package.json",
-            ":(exclude,glob)**/node_modules/**",
-            ":(exclude,glob)**/.svelte-kit/**",
-        ],
-    )?;
     let mut inputs = BTreeMap::new();
     inputs.insert(PathBuf::from(lock), lock_bytes);
     let mut modules = Vec::new();
     let mut kits = Vec::new();
+    let mut direct_packages = BTreeMap::new();
     let mut scripts = Vec::new();
     let mut workspaces = std::collections::BTreeSet::from([PathBuf::new()]);
     if let Some(names) = info["workspaces"].as_array() {
@@ -272,29 +261,56 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
         }
     }
     let root = safe_read(&project, Path::new("package.json"))?;
-    if lock == "bun.lockb"
-        && serde_json::from_slice::<Value>(&root)?
-            .get("workspaces")
-            .is_some()
-    {
-        bail!("workspace layout requires a text bun.lock");
+    let root_manifest: Value = serde_json_lenient::from_slice(&root)?;
+    if let Some(declared) = root_manifest.get("workspaces") {
+        ensure!(
+            lock != "bun.lockb",
+            "workspace layout requires a text bun.lock"
+        );
+        let patterns = declared
+            .as_array()
+            .or_else(|| declared["packages"].as_array())
+            .context("invalid workspace definition")?;
+        let mut args = vec![];
+        for value in patterns {
+            let pattern = value.as_str().context("invalid workspace pattern")?;
+            let (magic, pattern) = pattern
+                .strip_prefix('!')
+                .map_or(("glob", pattern), |p| ("exclude,glob", p));
+            let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+            if pattern.is_empty() {
+                continue;
+            }
+            args.push(format!(":({magic}){pattern}/package.json"));
+        }
+        if !args.is_empty() {
+            let mut cmd = crate::git_runner::command(&project)?;
+            let out = cmd
+                .args(["ls-files", "-co", "--exclude-standard", "-z", "--"])
+                .args(&args)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "could not enumerate declared Bun workspaces"
+            );
+            for bytes in out.stdout.split(|&c| c == 0).filter(|p| !p.is_empty()) {
+                let rel = Path::new(OsStr::from_bytes(bytes));
+                if project.join(rel).is_file() {
+                    ensure!(
+                        workspaces.contains(rel.parent().unwrap()),
+                        "workspace {} is missing from the frozen lockfile",
+                        rel.display()
+                    );
+                }
+            }
+        }
     }
-    let mut manifests = manifests
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
-    manifests.extend(workspaces.iter().map(|p| p.join("package.json")));
-    for rel in manifests {
-        if !project.join(&rel).try_exists()? {
-            continue;
-        }
+    for dir in &workspaces {
+        let rel = dir.join("package.json");
         let bytes = safe_read(&project, &rel)?;
-        let dir = rel.parent().unwrap().to_owned();
-        let m: Value =
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", rel.display()))?;
+        let m: Value = serde_json_lenient::from_slice(&bytes)
+            .with_context(|| format!("parse {}", rel.display()))?;
         inputs.insert(rel.clone(), bytes);
-        if !workspaces.contains(&dir) {
-            continue;
-        }
         modules.push(dir.join("node_modules"));
         let kit = ["devDependencies", "dependencies"]
             .into_iter()
@@ -310,7 +326,28 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
         }
         for group in ["dependencies", "devDependencies", "optionalDependencies"] {
             if let Some(deps) = m[group].as_object() {
-                for version in deps.values().filter_map(Value::as_str) {
+                for (name, version) in deps {
+                    // Dependency names form node_modules paths (possibly scoped).
+                    let components: Vec<_> = name.split('/').collect();
+                    ensure!(
+                        matches!(components.as_slice(), [one] if !one.starts_with('@'))
+                            || matches!(components.as_slice(), [scope, _] if scope.starts_with('@')),
+                        "invalid dependency name in {}",
+                        rel.display()
+                    );
+                    tree::relative(Path::new(name))?;
+                    ensure!(
+                        components
+                            .iter()
+                            .all(|part| !part.is_empty() && *part != "." && *part != ".."),
+                        "invalid dependency name in {}",
+                        rel.display()
+                    );
+                    direct_packages
+                        .entry(dir.clone())
+                        .or_insert_with(BTreeMap::new)
+                        .insert(name.clone(), m["optionalDependencies"].get(name).is_none());
+                    let version = version.as_str().context("invalid dependency version")?;
                     ensure!(
                         !["file:", "link:", "../", "./", "/", "~/"]
                             .iter()
@@ -358,6 +395,17 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
                 {
                     reason = Some("package patches or trusted dependency scripts");
                 }
+            }
+        }
+        if let Some(patches) = m.get("patchedDependencies") {
+            for patch in patches
+                .as_object()
+                .context("invalid patchedDependencies")?
+                .values()
+            {
+                let path = Path::new(patch.as_str().context("invalid patchedDependencies file")?);
+                let bytes = safe_read(&project, path)?;
+                inputs.insert(path.to_owned(), bytes);
             }
         }
         if let Some(map) = m["scripts"].as_object() {
@@ -516,6 +564,7 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
                 "HEAD",
                 "--",
                 ":(glob)**/src/routes/**",
+                ":(glob)**/src/params/**",
             ],
         ] {
             let out = crate::git_runner::command(&project)?.args(args).output()?;
@@ -534,6 +583,7 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
                 "-z",
                 "--",
                 ":(glob)**/src/routes/**",
+                ":(glob)**/src/params/**",
             ],
         )? {
             tree::field(&mut ready, rel.as_os_str().as_bytes());
@@ -545,6 +595,7 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
         files: inputs,
         modules,
         kits,
+        direct_packages,
         scripts,
         key,
         readiness_key: crate::journal::hex(&ready.finalize()),
