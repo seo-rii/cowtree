@@ -504,8 +504,18 @@ mod linux {
             if !offline(&w.path, &pointer)? {
                 worktree::deactivate_registered(&c.common_dir, &w.path)?;
             }
-            ensure!(offline(&w.path,&pointer)? && originals(w,&r.upper)?==r.originals,
-                "offline mountpoint, upper, or Git index changed after unmount; original upper retained at {:?}",r.upper);
+            ensure!(
+                offline(&w.path, &pointer)?,
+                "offline mountpoint changed after unmount"
+            );
+            if originals(w, &r.upper)? != r.originals {
+                // A writer in an inherited mount completed after the first
+                // copy. Once its connection is gone, recopy the final view.
+                worktree::restore_deactivated(&c.common_dir, &w.path)?;
+                stage(c, w, "eject_copying", &())?;
+                ensure!(can_refresh, "workspace changed again; retry cowtree eject");
+                return convert(c, w, false);
+            }
             stage(c, w, "eject_swapping", &())?;
         }
         ensure!(
@@ -526,9 +536,13 @@ mod linux {
             File::open(&arena)?.sync_all()?;
             File::open(w.path.parent().unwrap())?.sync_all()?;
         }
-        ensure!(stat_id(&w.path)?==r.candidate && offline(&candidate,&pointer)? &&
-            inspect(&w.path,false,false)?.0==r.view && originals(w,&r.upper)?==r.originals,
-            "exchanged checkout, underlying mountpoint, upper or index changed; retained both versions");
+        ensure!(
+            stat_id(&w.path)? == r.candidate
+                && offline(&candidate, &pointer)?
+                && inspect(&w.path, false, false)?.0 == r.view
+                && originals(w, &r.upper)? == r.originals,
+            "exchanged checkout, underlying mountpoint, upper or index changed; retained both versions"
+        );
         verify_registration(c, w)?;
         match fs::read(&meta) {
             Ok(bytes) => {

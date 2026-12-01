@@ -19,8 +19,9 @@ cowtree run . -- bun run dev
 The last command holds a workspace lease until the command exits. From the
 original checkout, use `git worktree remove ../search`. Use
 `cowtree status --json` to see which backend and readiness contract an
-allocation used. Running `cowtree enable` without a preset enables Git-only
-allocation. `cowtree add --git-only --detach ../scratch HEAD` explicitly
+allocation used. Running `cowtree enable` without a preset selects Git-only allocation by
+default, including after disabling a previously enabled Bun preset. Existing
+workspaces can still use their local preparation grant. `cowtree add --git-only --detach ../scratch HEAD` explicitly
 chooses the Git contract. Put cowtree's own add options before the Git
 arguments. Use `--` before a path that starts with a dash.
 
@@ -45,8 +46,12 @@ the local user repository index. The optional `cowtree setup --user-service`
 installs a systemd user timer that invokes the same command after login.
 Mounts must be visible in the requesting shell's mount namespace. A service
 in a different namespace reports the conflict and preserves the layers.
-The underlying guard identifies an offline mount. `doctor --deep` verifies
-source seals and checks a registered workspace and its environment outputs.
+From the main checkout, status reports an unmounted ready overlay as
+`offline`. Running repair or run inside its guarded directory resolves the
+workspace through the user repository index and remounts it. A repository
+leaves this index after creation is disabled and its last managed workspace
+is ejected or retired. `doctor --deep` verifies source seals and checks a
+registered workspace and its environment outputs.
 
 | State or diagnostic | What to do |
 | --- | --- |
@@ -62,6 +67,12 @@ the directory and its admin metadata across the final check to protect saves
 from external writers. The report names the retained paths. For overlays,
 the separate upper and recovery pin are retained as well. This can cost
 disk space after removal. Inspect retained data before reclaiming it.
+Cowtree keeps a worktree during an active Git index operation and when its
+only protecting ref belongs to the worktree itself. For tracked files marked assume-unchanged or skip-worktree, cowtree
+checks the working bytes through a private Git index before retirement.
+Edits in those files prevent removal. Repair restores a missing
+manager lock and reports a conflicting native user lock.
+
 Automatic workspace cleanup is opt-in. `cowtree add --ephemeral ...`
 creates an eligible workspace. `cowtree gc` applies the same safety checks
 to each eligible workspace and reports skips. Persistent worktrees stay in
@@ -72,7 +83,11 @@ each workspace you want to keep. Eject preserves tracked, untracked and
 ignored content. On an overlay it verifies a private copy and the state
 across strict unmount before switching the directory. A failure preserves
 the candidate copy and original layers. After all allocations have been
-ejected or retired, remove the selected integrations.
+ejected or retired, remove the selected integrations. On Linux, finalizing
+an overlay eject needs a mounted fusectl filesystem at
+`/sys/fs/fuse/connections` to verify that the old connection has closed.
+If another namespace still holds the old mount, close or unmount that
+view and retry eject. Cowtree includes intervening edits in the new copy.
 
 ```sh
 cowtree uninstall --shim-dir "$HOME/.local/share/cowtree/bin"

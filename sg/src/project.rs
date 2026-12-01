@@ -1,6 +1,6 @@
 //! Repository declarations choose among implemented policies. Personal grants
 //! for commands and local files live outside the checked-out project.
-use crate::engine::{enabled, ReadyLevel};
+use crate::engine::{default_environment, ReadyLevel};
 use crate::environment;
 use crate::git_runner::GitContext;
 use anyhow::{bail, ensure, Context, Result};
@@ -238,23 +238,36 @@ fn read_settings(c: &GitContext) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn policy(c: &GitContext, requested: Option<ReadyLevel>) -> Result<ProjectPolicy> {
+fn policy(
+    c: &GitContext,
+    requested: Option<ReadyLevel>,
+    previously_environment: bool,
+) -> Result<ProjectPolicy> {
     let grant = environment::enabled(&c.common_dir);
-    let mut plan = resolve(read_settings(c)?.as_deref(), enabled(c) && grant)?;
+    let mut plan = resolve(
+        read_settings(c)?.as_deref(),
+        previously_environment || default_environment(c, grant)?,
+    )?;
     if let Some(level) = requested {
         plan.level = level;
     }
-    ensure!(plan.level == ReadyLevel::Git || grant,
-            "environment readiness requires a local grant; review and run cowtree enable --preset bun-sveltekit");
+    ensure!(
+        plan.level == ReadyLevel::Git || grant,
+        "environment readiness requires a local grant; review and run cowtree enable --preset bun-sveltekit"
+    );
     Ok(plan)
 }
 
 pub(crate) fn load_project(c: &GitContext) -> Result<ProjectPolicy> {
-    policy(c, None)
+    policy(c, None, false)
+}
+
+pub(crate) fn level_for_run(c: &GitContext, previously_environment: bool) -> Result<ReadyLevel> {
+    Ok(policy(c, None, previously_environment)?.level)
 }
 
 pub(crate) fn backend_for_request(c: &GitContext, level: ReadyLevel) -> Result<Option<String>> {
-    Ok(policy(c, Some(level))?.backend)
+    Ok(policy(c, Some(level), false)?.backend)
 }
 
 #[cfg(test)]

@@ -18,21 +18,67 @@ pub(super) fn health(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
     if w.backend == "overlay" {
         worktree::repair_registered(&c.common_dir, &w.path)?;
     }
-    verify_registration(c, w)
+    verify_registration(c, w)?;
+    restore_manager_lock(c, w)?;
+    environment::ensure_idle(&c.common_dir, &w.path)
+}
+
+fn restore_manager_lock(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    let lock = w.git_admin_dir.join("locked");
+    match fs::read_to_string(&lock) {
+        Ok(value) => ensure!(
+            value.trim_end() == reason(w),
+            "workspace lock has changed at {:?}",
+            w.path
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            success(
+                c.command()
+                    .args(["worktree", "lock", "--reason"])
+                    .arg(reason(w))
+                    .arg("--")
+                    .arg(&w.path)
+                    .status()?,
+            )?;
+            File::open(lock)?.sync_all()?;
+            File::open(&w.git_admin_dir)?.sync_all()?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 pub fn recover_entry(c: &GitContext) -> Result<()> {
     // Entering an active user's hook is legal; the hook's worktree is already
     // materialized. Destructive operations take the exclusive lock themselves.
-    for w in workspaces(c)? {
-        if c.cwd.starts_with(&w.path) {
-            if w.backend == "overlay" {
-                let file = path_lock(c, &w.path)?;
-                if file.try_lock().is_ok() {
-                    health(c, &w)?;
-                }
-            }
-            break;
+    let admin = git_path(c.command().args(["rev-parse", "--absolute-git-dir"]))?;
+    if admin.parent() != Some(c.common_dir.join("worktrees").as_path()) {
+        return Ok(());
+    }
+    let id = match fs::read_to_string(admin.join("cowtree-id")) {
+        Ok(id) => id,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                !fs::read(admin.join("locked")).is_ok_and(|b| b.starts_with(b"cowtree:")),
+                "CWT_RECOVERY_REQUIRED missing workspace identity at {}",
+                admin.display()
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let w = allocation_by_id(c, &id)?;
+    if retired(&w.lifecycle) {
+        return Ok(());
+    }
+    ensure!(
+        w.git_admin_dir == admin && c.cwd.starts_with(&w.path),
+        "CWT_RECOVERY_REQUIRED changed workspace registration"
+    );
+    if w.backend == "overlay" {
+        let file = path_lock(c, &w.path)?;
+        if file.try_lock().is_ok() {
+            health(c, &w)?;
         }
     }
     Ok(())
@@ -59,6 +105,7 @@ pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
                 | "registration_uncertain"
                 | "git_registered"
                 | "git_ready"
+                | "mount_requested"
                 | "materializing" => {
                     ensure!(
                         w.replayable,
@@ -111,7 +158,7 @@ pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
 pub fn set_user_lock(c: &GitContext, p: &Path, reason: Option<&str>) -> Result<()> {
     let _guard = exclusive(c, &normalized(c, p)?)?;
     let mut w = require(c, p)?;
-    verify_registration(c, &w)?;
+    health(c, &w)?;
     ensure!(
         reason.is_some() != w.user_lock_reason.is_some(),
         "user lock already in requested state"
@@ -133,15 +180,18 @@ pub fn run(c: &GitContext, p: &Path, args: &[OsString]) -> Result<i32> {
         .try_lock_shared()
         .with_context(|| format!("CWT_WORKSPACE_BUSY {}", path.display()))?;
     let mut w = require(c, p)?;
-    let level = if w.environment_requested {
-        ReadyLevel::Environment
-    } else {
-        default_level(&GitContext::discover(&w.path).unwrap_or_else(|_| c.clone()))?
-    };
     let live = if w.backend == "overlay" {
         worktree::healthy_registered(&c.common_dir, &w.path)?
     } else {
         true
+    };
+    // Read settings from the actual branch after a switch. An offline guard
+    // cannot identify that branch until the exclusive repair remounts it.
+    let mut level = if live {
+        verify_registration(c, &w)?;
+        crate::project::level_for_run(&GitContext::discover(&w.path)?, w.environment_requested)?
+    } else {
+        ReadyLevel::Git
     };
     let ready = live
         && w.lifecycle == "ready"
@@ -160,6 +210,10 @@ pub fn run(c: &GitContext, p: &Path, args: &[OsString]) -> Result<i32> {
             "workspace was replaced before preparation"
         );
         health(c, &w)?;
+        level = crate::project::level_for_run(
+            &GitContext::discover(&w.path)?,
+            w.environment_requested,
+        )?;
         finish(c, &mut w, level, &())?;
         lease
             .try_lock_shared()
@@ -170,6 +224,7 @@ pub fn run(c: &GitContext, p: &Path, args: &[OsString]) -> Result<i32> {
         "workspace changed while acquiring lease"
     );
     verify_registration(c, &w)?;
+    environment::ensure_idle(&c.common_dir, &w.path)?;
     let mut cmd = Command::new(program);
     cmd.current_dir(&path)
         .args(argv)
@@ -216,28 +271,142 @@ pub struct RemoveReport {
     pub retained_registration: PathBuf,
 }
 
+fn check_git_operation(w: &WorkspaceHandle) -> Result<()> {
+    for entry in fs::read_dir(&w.git_admin_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.as_bytes();
+        let operation = matches!(
+            bytes,
+            b"index.lock"
+                | b"HEAD.lock"
+                | b"MERGE_HEAD"
+                | b"CHERRY_PICK_HEAD"
+                | b"REVERT_HEAD"
+                | b"rebase-apply"
+                | b"rebase-merge"
+                | b"BISECT_START"
+                | b"sequencer"
+                | b"modules"
+        ) || (bytes.starts_with(b"next-index-") && bytes.ends_with(b".lock"));
+        ensure!(
+            !operation,
+            "CWT_WORKSPACE_BUSY Git operation or submodule data retained at {:?}",
+            entry.path()
+        );
+    }
+    Ok(())
+}
+
+fn check_tracked(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let files = output(c.at(&w.path).args(["ls-files", "--stage", "-v", "-z"]))?;
+    let mut flagged = Vec::new();
+    for entry in files.split(|&b| b == 0).filter(|row| !row.is_empty()) {
+        ensure!(
+            entry.len() >= 3 && entry[1] == b' ',
+            "invalid ls-files record"
+        );
+        let flag = entry[0];
+        if !(flag.is_ascii_lowercase() || flag == b'S') {
+            continue;
+        }
+        let record = &entry[2..];
+        let tab = record
+            .iter()
+            .position(|&b| b == b'\t')
+            .context("missing index pathname")?;
+        let path = w.path.join(OsStr::from_bytes(&record[tab + 1..]));
+        if flag.eq_ignore_ascii_case(&b'S')
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue; // The usual out-of-cone entry in a clean sparse checkout.
+        }
+        // Reinsert the indexed mode, object ID and stage in a private index.
+        // This clears the ignore flags AND cached stat information so Git
+        // actually rereads the worktree using its filter and filemode rules.
+        flagged.extend_from_slice(record);
+        flagged.push(0);
+    }
+    let mut status = c.at(&w.path);
+    status.args([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=no",
+        "--ignore-submodules=none",
+    ]);
+    if flagged.is_empty() {
+        ensure!(
+            output(&mut status)?.is_empty(),
+            "tracked or staged changes at {}",
+            w.path.display()
+        );
+        return Ok(());
+    }
+    // Keep a split index beside its shared base. The UUID name also keeps
+    // any in-flight Git helper from a previous crash on its own index.
+    let scratch = w
+        .git_admin_dir
+        .join(format!("cowtree-inspect-{}", Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        fs::copy(w.git_admin_dir.join("index"), &scratch)?;
+        let mut update = c
+            .at(&w.path)
+            .args([
+                "-c",
+                "core.ignoreStat=false",
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.sparseCheckout=false",
+                "update-index",
+                "-z",
+                "--index-info",
+            ])
+            .env("GIT_INDEX_FILE", &scratch)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let written = update
+            .stdin
+            .take()
+            .context("missing index pipe")?
+            .write_all(&flagged);
+        let exit = update.wait()?;
+        written?;
+        success(exit)?;
+        status.env("GIT_INDEX_FILE", &scratch);
+        ensure!(
+            output(&mut status)?.is_empty(),
+            "tracked or staged changes at {}",
+            w.path.display()
+        );
+        Ok(())
+    })();
+    let cleaned = fs::remove_file(scratch);
+    result?;
+    cleaned?;
+    Ok(())
+}
+
 fn check_removable(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
     ensure!(
         w.user_lock_reason.is_none(),
         "workspace is locked by user: {:?}",
         w.user_lock_reason
     );
+    check_git_operation(w)?;
+    check_tracked(c, w)?;
     let locked = fs::read_to_string(w.git_admin_dir.join("locked"))?;
     ensure!(
         locked.trim_end() == reason(w),
         "workspace lock has changed; preserved {}",
-        w.path.display()
-    );
-    ensure!(
-        output(c.at(&w.path).args([
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=no",
-            "--ignore-submodules=none"
-        ]))?
-        .is_empty(),
-        "tracked or staged changes at {}",
         w.path.display()
     );
     let others = output(c.at(&w.path).args(["ls-files", "--others", "-z"]))?;
@@ -252,36 +421,31 @@ fn check_removable(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             );
         }
     }
-    let detached = c
+    let branch = c
         .at(&w.path)
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()?;
-    if !detached.status.success() {
-        ensure!(detached.status.code() == Some(1), "cannot identify HEAD");
+    ensure!(
+        branch.status.success() || branch.status.code() == Some(1),
+        "cannot identify HEAD"
+    );
+    if !branch.stdout.starts_with(b"refs/heads/") {
+        let refs = output(c.at(&c.common_dir).args([
+            "--no-replace-objects",
+            "for-each-ref",
+            &format!("--contains={}", oid(c, &w.path)?),
+            "--format=%(refname)",
+        ]))?;
+        let private = [
+            b"refs/worktree/".as_slice(),
+            b"refs/bisect/",
+            b"refs/rewritten/",
+        ];
         ensure!(
-            !output(c.at(&w.path).args([
-                "for-each-ref",
-                "--contains=HEAD",
-                "--format=%(refname)"
-            ]))?
-            .is_empty(),
-            "detached HEAD has no containing ref; preserve it before removal"
-        );
-    }
-    for name in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-apply",
-        "rebase-merge",
-        "BISECT_START",
-        "sequencer",
-        "modules",
-    ] {
-        ensure!(
-            !w.git_admin_dir.join(name).try_exists()?,
-            "Git operation or submodule data retained at {}",
-            w.git_admin_dir.join(name).display()
+            refs.split(|&b| b == b'\n')
+                .any(|name| !name.is_empty()
+                    && !private.iter().any(|prefix| name.starts_with(prefix))),
+            "detached HEAD has no containing shared ref; preserve it before removal"
         );
     }
     Ok(())
@@ -320,9 +484,17 @@ pub fn remove(c: &GitContext, p: &Path, policy: RemovePolicy) -> Result<RemoveRe
     w.operation_id = Uuid::new_v4().to_string();
     stage(c, &mut w, "removing", &())?;
     if w.backend == "overlay" {
-        worktree::deactivate_registered(&c.common_dir, &w.path)?;
+        if let Err(e) = worktree::deactivate_registered(&c.common_dir, &w.path) {
+            // A strict unmount can fail while the original workspace is still
+            // fully live. Return it immediately to its recorded readiness.
+            if worktree::healthy_registered(&c.common_dir, &w.path).unwrap_or(false) {
+                cancel_removal(c, &mut w)?;
+            }
+            return Err(e);
+        }
     }
     verify_registration(c, &w)?;
+    check_git_operation(&w)?;
     ensure!(
         fs::read_to_string(w.git_admin_dir.join("locked"))?.trim_end() == reason(&w),
         "lock changed during removal"
@@ -423,6 +595,22 @@ pub fn gc(c: &GitContext) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"removed_snapshots":removed,"retired":retired,"kept":kept}))
 }
 
+fn cancel_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<()> {
+    verify_registration(c, w)?;
+    restore_manager_lock(c, w)?;
+    let phase = match (w.git_readiness.as_str(), w.environment_readiness.as_str()) {
+        ("ready", "failed") => "environment_failed",
+        ("ready", _) => "ready",
+        ("hook_failed", _) => "hook_failed",
+        ("hook_outcome_unknown", _) => "hook_outcome_unknown",
+        _ => bail!(
+            "CWT_RECOVERY_REQUIRED interrupted checkout retained at {:?}",
+            w.path
+        ),
+    };
+    stage(c, w, phase, &())
+}
+
 fn resume_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<()> {
     let files = w
         .path
@@ -433,6 +621,12 @@ fn resume_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<()> {
         .join("retained")
         .join(&w.workspace_id)
         .join("registration");
+    if !files.try_exists()? && !admin.try_exists()? && w.path.is_dir() {
+        if w.backend == "overlay" {
+            worktree::restore_deactivated(&c.common_dir, &w.path)?;
+        }
+        return cancel_removal(c, w);
+    }
     ensure!(
         files.is_dir() && !w.path.try_exists()?,
         "CWT_RECOVERY_REQUIRED inspect original and retained path {:?}",

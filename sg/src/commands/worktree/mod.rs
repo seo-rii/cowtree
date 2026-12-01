@@ -222,6 +222,7 @@ pub(crate) use add::{
 };
 pub(crate) use overlay::{
     deactivate_registered, healthy_registered, registered_upper, repair_registered,
+    restore_deactivated,
 };
 pub(crate) fn resolved_target(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(repo::lexical_normalize(&repo::resolved_path(path)?))

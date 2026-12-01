@@ -768,8 +768,86 @@ pub(crate) fn repair_registered(common: &Path, target: &Path) -> Result<bool> {
             ),
         }
     }
+    check_offline(&state, target)?;
+    wait_for_detach(&state)?;
     activate(&admin, target, &state)?;
     Ok(true)
+}
+
+// A FUSE connection belongs to the superblock. The last unmount in one
+// namespace need not release it. fusectl exposes the connection for as long
+// as any inherited mount can continue to serve writes to this upper.
+#[cfg(target_os = "linux")]
+fn connection_live(id: &serde_json::Value) -> Result<bool> {
+    if id["boot"].as_str() != Some(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()) {
+        return Ok(false);
+    }
+    let device: u32 = id["device"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("0:"))
+        .context("missing FUSE device identity")?
+        .parse()?;
+    let root = Path::new("/sys/fs/fuse/connections");
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the argument is NUL-terminated and statfs initializes stat on success.
+    let status = unsafe { libc::statfs(c"/sys/fs/fuse/connections".as_ptr(), stat.as_mut_ptr()) };
+    anyhow::ensure!(
+        status == 0 && unsafe { stat.assume_init() }.f_type == 0x65735543,
+        "CWT_RECOVERY_REQUIRED: mount fusectl at /sys/fs/fuse/connections to verify that all workspace mounts are closed"
+    );
+    Ok(root.join(device.to_string()).try_exists()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connection_live(_: &serde_json::Value) -> Result<bool> {
+    bail!("overlay connection inspection requires Linux")
+}
+
+fn wait_for_detach(state: &State) -> Result<()> {
+    let previous = match fs::read(state.overlay_dir.join("mount.json")) {
+        Ok(data) => serde_json::from_slice(&data)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for _ in 0..10 {
+        if !connection_live(&previous)? {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    anyhow::ensure!(
+        !connection_live(&previous)?,
+        "CWT_WORKSPACE_BUSY: FUSE connection still active in a different mount namespace or held by another mount; close that workspace view and retry"
+    );
+    Ok(())
+}
+
+/// Recover the original view after a retirement or conversion was interrupted
+/// before publishing the replacement. Only rewrite our own previously restored
+/// gitfile in a directory otherwise completely empty.
+pub(crate) fn restore_deactivated(common: &Path, target: &Path) -> Result<()> {
+    let (admin, state) = checked_state(common, target)?;
+    if owned_id(target, &state)?.is_none() {
+        wait_for_detach(&state)?;
+        let expected = fs::read(state.overlay_dir.join("upper/.git"))?;
+        let path = target.join(".git");
+        let mut entries = fs::read_dir(target)?;
+        if let Some(first) = entries.next().transpose()? {
+            if first.file_name() == ".git"
+                && first.file_type()?.is_file()
+                && entries.next().transpose()?.is_none()
+                && fs::read(&path)? == expected
+            {
+                anyhow::ensure!(
+                    live_git_dir_from_pointer(target, &expected).as_ref() == Some(&admin),
+                    "registration changed"
+                );
+                crate::journal::write(&path, &guard(&state))?;
+            }
+        }
+    }
+    repair_registered(common, target)?;
+    Ok(())
 }
 
 /// Strictly detach the owned mount and restore the Git link. Keep the upper
@@ -777,9 +855,14 @@ pub(crate) fn repair_registered(common: &Path, target: &Path) -> Result<bool> {
 pub(crate) fn deactivate_registered(common: &Path, target: &Path) -> Result<()> {
     let (_, state) = checked_state(common, target)?;
     if let Some(id) = owned_id(target, &state)? {
+        anyhow::ensure!(
+            connection_live(&id)?,
+            "CWT_RECOVERY_REQUIRED: cannot observe the workspace FUSE connection before unmount"
+        );
         unmount_observed(target, &id)?;
     }
     check_offline(&state, target)?;
+    wait_for_detach(&state)?;
     crate::journal::write(
         &target.join(".git"),
         &fs::read(state.overlay_dir.join("upper/.git"))?,
