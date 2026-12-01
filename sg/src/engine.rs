@@ -790,11 +790,6 @@ pub fn deep_check(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
     }
     output(c.at(&w.path).args(["ls-files", "--stage", "-z"]))?;
     if w.environment_readiness == "ready" {
-        ensure!(
-            environment::outputs_present(&c.common_dir, &w.path)?,
-            "environment outputs missing at {}",
-            w.path.display()
-        );
         environment::verify_outputs(&c.common_dir, &w.path)?;
     }
     Ok(())
