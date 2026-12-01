@@ -68,7 +68,7 @@ pub fn recover_entry(c: &GitContext) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let w = allocation_by_id(c, &id)?;
-    if retired(&w.lifecycle) {
+    if retired(&w.lifecycle) || (w.git_admin_dir == admin && c.cwd.starts_with(&admin)) {
         return Ok(());
     }
     ensure!(

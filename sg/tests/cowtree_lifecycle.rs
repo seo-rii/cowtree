@@ -1052,27 +1052,34 @@ fn clean_disabled_repositories_leave_the_user_index_after_the_last_retirement() 
 
 #[test]
 fn moving_an_enabled_repository_checks_the_uuid_of_the_old_paths_occupant() {
-    let root = fixture();
-    ok(cli(&root, &["enable"]).output().unwrap());
-    let repo = root.0.join("repo");
-    let moved = root.0.join("moved");
-    fs::rename(&repo, &moved).unwrap();
-    fs::create_dir(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    ok(cli(&root, &["enable"]).output().unwrap());
-    ok(cli(&root, &["enable"])
-        .current_dir(&moved)
-        .output()
-        .unwrap());
-    ok(cli(&root, &["add", "--detach", "../wt"])
-        .current_dir(&moved)
-        .output()
-        .unwrap());
-    ok(cli(&root, &["repair", "--all"]).output().unwrap());
-
-    let original = fs::read(moved.join(".git/cowtree/repo.json")).unwrap();
-    fs::write(repo.join(".git/cowtree/repo.json"), original).unwrap();
-    refused(&root, &["enable"], "UUID collision");
+    for replacement_managed in [false, true] {
+        let root = fixture();
+        ok(cli(&root, &["enable"]).output().unwrap());
+        let repo = root.0.join("repo");
+        let moved = root.0.join("moved");
+        fs::rename(&repo, &moved).unwrap();
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        if replacement_managed {
+            ok(cli(&root, &["enable"]).output().unwrap());
+        }
+        ok(cli(&root, &["enable"])
+            .current_dir(&moved)
+            .output()
+            .unwrap());
+        ok(cli(&root, &["add", "--detach", "../wt"])
+            .current_dir(&moved)
+            .output()
+            .unwrap());
+        ok(cli(&root, &["repair", "--all"]).output().unwrap());
+        fs::create_dir_all(repo.join(".git/cowtree")).unwrap();
+        fs::copy(
+            moved.join(".git/cowtree/repo.json"),
+            repo.join(".git/cowtree/repo.json"),
+        )
+        .unwrap();
+        refused(&root, &["enable"], "UUID collision");
+    }
 }
 
 #[test]
@@ -1098,7 +1105,12 @@ fn shim_status_opens_only_the_current_workspaces_records() {
         removed["workspace_id"].as_str().unwrap()
     ));
     fs::write(retired_manifest, b"intentionally unreadable retired record").unwrap();
-    for cwd in [repo, root.0.join("live")] {
+    let admin = PathBuf::from(
+        String::from_utf8(git(&root.0.join("live"), &["rev-parse", "--absolute-git-dir"]).stdout)
+            .unwrap()
+            .trim_end(),
+    );
+    for cwd in [repo, root.0.join("live"), admin] {
         let mut command = Command::new(shimdir.join("git"));
         ok(command
             .args(["rev-parse", "--verify", "HEAD"])

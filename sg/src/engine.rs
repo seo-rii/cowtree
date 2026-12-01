@@ -129,16 +129,26 @@ fn repo_identity(c: &GitContext) -> Result<String> {
         let old = fs::read(&index)?;
         let old = Path::new(OsStr::from_bytes(&old));
         if old != c.common_dir && old.try_exists()? {
-            let occupant: serde_json::Value = journal::read(&old.join("cowtree/repo.json"))?;
-            let other = occupant["repo_id"]
-                .as_str()
-                .context("missing repository UUID")?;
-            journal::checked_uuid(other)?;
-            ensure!(
-                occupant["schema"] == 1 && other != id,
-                "repository UUID collision with {}",
-                old.display()
-            );
+            let identity = old.join("cowtree/repo.json");
+            if identity.try_exists()? {
+                let occupant: serde_json::Value = journal::read(&identity)?;
+                let other = occupant["repo_id"]
+                    .as_str()
+                    .context("missing repository UUID")?;
+                journal::checked_uuid(other)?;
+                ensure!(
+                    occupant["schema"] == 1 && other != id,
+                    "repository UUID collision with {}",
+                    old.display()
+                );
+            } else {
+                let occupant = GitContext::from_runner(c.git.clone(), old, &[])?;
+                ensure!(
+                    occupant.common_dir == old,
+                    "cannot identify the repository at the former location {}",
+                    old.display()
+                );
+            }
         }
     }
     if fs::read(&index).ok().as_deref() != Some(c.common_dir.as_os_str().as_bytes()) {
