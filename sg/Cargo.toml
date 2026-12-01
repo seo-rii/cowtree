@@ -23,6 +23,10 @@ path = "src/bin/simgit.rs"
 name = "sg"
 path = "src/bin/sg.rs"
 
+[[bin]]
+name = "cowtree"
+path = "src/bin/cowtree.rs"
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

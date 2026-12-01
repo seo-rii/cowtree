@@ -26,6 +26,12 @@ pub fn add(mut args: WorktreeAdd, json: bool) -> Result<()> {
     }
     let cwd = std::env::current_dir()?;
     let repo = discover_repo(&cwd)?;
+    if repo.common_git_dir.join("cowtree/enabled").is_file()
+        && args.sparse.is_empty()
+        && !args.require_cow
+    {
+        return super::managed::add(&repo, &cwd, &args, json);
+    }
     let created = create_worktree(&repo, &cwd, &args, None)?;
     // Only now, with every marker written: until then gc and prune must see
     // the worktree locked. Keep it last; see

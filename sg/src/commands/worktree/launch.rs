@@ -262,6 +262,9 @@ pub fn run_in_worktree(args: WorktreeRun, json: bool) -> Result<()> {
     }
     let cwd = std::env::current_dir()?;
     let repo = discover_repo(&cwd)?;
+    if let Some(code) = super::managed::launch(&repo, &cwd, &args)? {
+        std::process::exit(code);
+    }
     let template = WorktreeAdd {
         branch: args.branch,
         detach: false,

@@ -57,12 +57,14 @@
 //! ```
 
 mod commands;
+mod cowtree_cli;
 pub mod engine;
 pub mod environment;
 pub mod git_compat;
 pub mod git_runner;
 pub(crate) mod journal;
 mod project;
+pub use cowtree_cli::run as run_cowtree_cli;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

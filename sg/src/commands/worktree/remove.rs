@@ -429,6 +429,13 @@ pub fn remove(args: WorktreeRemove, json: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let repo = discover_repo(&cwd)?;
     // One listing serves the lookup and the entry: each reads every registration.
+    if let Some(token) = args
+        .target
+        .as_deref()
+        .and_then(|s| s.strip_prefix("cowtree:"))
+    {
+        return super::managed::remove_token(&cwd, token, &args, json);
+    }
     let entries = list_worktrees(&repo)?;
     let (target, gone) = match lookup_worktree_target_in(&repo, &entries, args.target.as_deref())? {
         TargetLookup::Found(path) => (path, false),
@@ -443,6 +450,12 @@ pub fn remove(args: WorktreeRemove, json: bool) -> Result<()> {
         // much it looks like one: finishing that teardown is its own path.
         TargetLookup::Stray(path) => return remove_stray(&path, &args, json),
     };
+    if repo.common_git_dir.join("cowtree").is_dir() {
+        let c = crate::engine::GitContext::discover(&cwd)?;
+        if crate::engine::managed(&c, &target)? {
+            return super::managed::remove(&c, &target, None, &args, json);
+        }
+    }
     let entry = entries.into_iter().find(|entry| entry.path == target);
     // Git cannot remove the main worktree, so refuse before --commit commits
     // the user's files in it and teardown then fails. First, so a main entry

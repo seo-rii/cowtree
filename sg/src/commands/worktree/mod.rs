@@ -16,6 +16,7 @@ mod index;
 mod launch;
 mod locks;
 mod maintenance;
+mod managed;
 mod overlay;
 mod registry;
 mod remove;
