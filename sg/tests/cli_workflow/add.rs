@@ -243,12 +243,19 @@ fn cow_materialization_reproduces_the_checkout_git_would_make() {
         fs::read_link(worktree.join("link.txt")).unwrap(),
         Path::new("nested/deep/data.txt")
     );
-    let mode = std::os::unix::fs::PermissionsExt::mode(
-        &fs::metadata(worktree.join("script.sh"))
-            .unwrap()
-            .permissions(),
+    // Git applies the process umask when checking out an executable.
+    git(
+        &repo,
+        &["worktree", "add", "--quiet", "--detach", "../native"],
     );
-    assert_eq!(mode & 0o111, 0o111, "executable bit lost: {mode:o}");
+    let mode = |dir: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(dir.join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+    };
+    assert_eq!(mode(&worktree), mode(&root.join("native")));
 
     let status = isolated("git")
         .current_dir(&worktree)
