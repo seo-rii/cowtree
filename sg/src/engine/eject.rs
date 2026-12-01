@@ -389,11 +389,24 @@ mod linux {
                 .arg(&checkout)
                 .status()?,
         )?;
+        let copied_view = inspect(&checkout, false, true)?.0;
         ensure!(
-            inspect(&checkout, false, true)?.0 == view
-                && inspect(&w.path, false, false)?.0 == view
-                && originals(w, &upper)? == before,
-            "checkout changed while copying; retry cowtree eject"
+            inspect(&w.path, false, false)?.0 == view,
+            "CWT_WORKSPACE_BUSY workspace contents changed during eject copy; stop writers and retry cowtree eject"
+        );
+        let after = originals(w, &upper)?;
+        ensure!(
+            after.upper == before.upper,
+            "CWT_WORKSPACE_BUSY overlay upper changed during eject copy; stop writers and retry cowtree eject"
+        );
+        ensure!(
+            after.index == before.index,
+            "CWT_WORKSPACE_BUSY Git index changed during eject copy; finish Git operations and retry cowtree eject"
+        );
+        ensure!(
+            copied_view == view,
+            "eject staging copy differs from the verified workspace at {:?}; inspect the retained copy at {:?}",
+            w.path, checkout
         );
         let record = Verified {
             workspace_id: w.workspace_id.clone(),
