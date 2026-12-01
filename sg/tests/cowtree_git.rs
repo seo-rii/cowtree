@@ -8,6 +8,11 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+#[path = "git_cases/differential.rs"]
+mod differential;
+#[path = "git_cases/recipes.rs"]
+mod recipes;
+
 struct Fixture {
     root: PathBuf,
     repo: PathBuf,
@@ -48,12 +53,17 @@ impl Fixture {
     fn cmd(&self, program: impl AsRef<OsStr>) -> Command {
         let mut c = Command::new(program);
         c.current_dir(&self.repo)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.root)
+            .env("TMPDIR", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
             .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
         c
