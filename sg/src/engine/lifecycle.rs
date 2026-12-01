@@ -49,9 +49,12 @@ fn restore_manager_lock(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
 }
 
 pub fn recover_entry(c: &GitContext) -> Result<()> {
-    // Entering an active user's hook is legal; the hook's worktree is already
-    // materialized. Destructive operations take the exclusive lock themselves.
     let admin = git_path(c.command().args(["rev-parse", "--absolute-git-dir"]))?;
+    recover_entry_at(c, &admin)
+}
+
+pub(crate) fn recover_entry_at(c: &GitContext, admin: &Path) -> Result<()> {
+    // Entering an active user's hook is legal while holding its mutation lock.
     if admin.parent() != Some(c.common_dir.join("worktrees").as_path()) {
         return Ok(());
     }
@@ -68,7 +71,7 @@ pub fn recover_entry(c: &GitContext) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let w = allocation_by_id(c, &id)?;
-    if retired(&w.lifecycle) || (w.git_admin_dir == admin && c.cwd.starts_with(&admin)) {
+    if retired(&w.lifecycle) || (w.git_admin_dir == admin && c.cwd.starts_with(admin)) {
         return Ok(());
     }
     ensure!(

@@ -1110,15 +1110,24 @@ fn shim_status_opens_only_the_current_workspaces_records() {
             .unwrap()
             .trim_end(),
     );
-    for cwd in [repo, root.0.join("live"), admin] {
-        let mut command = Command::new(shimdir.join("git"));
-        ok(command
+    for (i, cwd) in [repo, root.0.join("live"), admin].into_iter().enumerate() {
+        let trace = root.0.join(format!("trace-{i}"));
+        ok(Command::new(shimdir.join("git"))
             .args(["rev-parse", "--verify", "HEAD"])
             .current_dir(cwd)
+            .env("GIT_TRACE2_EVENT", &trace)
             .env("XDG_CONFIG_HOME", root.0.join("config"))
             .env("XDG_STATE_HOME", root.0.join("state"))
             .output()
             .unwrap());
+        let starts = fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["event"] == "start"
+            })
+            .count();
+        assert_eq!(starts, 2, "one discovery plus the original Git command");
     }
     assert!(!cli(&root, &["repair"]).output().unwrap().status.success());
 }
@@ -1152,4 +1161,13 @@ fn delayed_readiness_cannot_prepare_a_replacement_at_the_same_path() {
         "{error:#}"
     );
     assert_eq!(report(&root, &["status", "../reuse"])[0], current);
+}
+
+#[test]
+fn repository_discovery_preserves_newlines_in_git_directory_paths() {
+    let root = fixture();
+    let moved = root.0.join("repo\nwith newline");
+    fs::rename(root.0.join("repo"), &moved).unwrap();
+    let c = GitContext::discover(&moved).unwrap();
+    assert_eq!(c.common_dir, moved.join(".git").canonicalize().unwrap());
 }

@@ -363,24 +363,54 @@ impl GitContext {
     }
 
     pub(crate) fn from_runner(git: GitRunner, cwd: &Path, selection: &[OsString]) -> Result<Self> {
+        Self::discover_dirs(git, cwd, selection).map(|(c, _)| c)
+    }
+
+    pub(crate) fn discover_dirs(
+        git: GitRunner,
+        cwd: &Path,
+        selection: &[OsString],
+    ) -> Result<(Self, PathBuf)> {
         let cwd = cwd.canonicalize()?;
-        let out = git
-            .command(&cwd)
-            .args(selection)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr).trim_end()
-        );
-        let bytes = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
-        let common_dir = Path::new(OsStr::from_bytes(bytes)).canonicalize()?;
-        Ok(Self {
-            cwd,
-            common_dir,
-            git,
-        })
+        let query = |fields: &[&str]| -> Result<Vec<u8>> {
+            let out = git
+                .command(&cwd)
+                .args(selection)
+                .args(["rev-parse", "--path-format=absolute"])
+                .args(fields)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            );
+            let mut bytes = out.stdout;
+            ensure!(bytes.pop() == Some(b'\n'), "invalid Git directory output");
+            Ok(bytes)
+        };
+        // Git 2.39 has no NUL-delimited rev-parse output. Read both paths in
+        // one process in the common case. Separate queries preserve literal
+        // newlines in either directory name.
+        let pair = query(&["--git-common-dir", "--absolute-git-dir"])?;
+        let fields: Vec<_> = pair.split(|&b| b == b'\n').collect();
+        let (common, admin) = match fields.as_slice() {
+            [common, admin] => (
+                PathBuf::from(OsStr::from_bytes(common)),
+                PathBuf::from(OsStr::from_bytes(admin)),
+            ),
+            _ => (
+                PathBuf::from(OsString::from_vec(query(&["--git-common-dir"])?)),
+                PathBuf::from(OsString::from_vec(query(&["--absolute-git-dir"])?)),
+            ),
+        };
+        Ok((
+            Self {
+                cwd,
+                common_dir: common.canonicalize()?,
+                git,
+            },
+            admin,
+        ))
     }
 
     pub fn has_overrides(&self) -> bool {

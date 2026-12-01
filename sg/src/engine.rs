@@ -16,6 +16,7 @@ use std::process::{Command, ExitStatus};
 use uuid::Uuid;
 
 mod lifecycle;
+pub(crate) use lifecycle::recover_entry_at;
 pub use lifecycle::{
     eject, gc, reconcile, recover_entry, remove, remove_path, run, set_user_lock, RemovePolicy,
     RemoveReport,

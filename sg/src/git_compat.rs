@@ -314,8 +314,8 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
         bail!("cannot identify the worktree selected by these Git global options; rerun the worktree operation with -C");
     }
     let runner = git.clone().configured(call.config);
-    let discover = || GitContext::from_runner(runner.clone(), &call.cwd, &call.selectors);
-    let ctx = match discover() {
+    let discover = || GitContext::discover_dirs(runner.clone(), &call.cwd, &call.selectors);
+    let (ctx, admin) = match discover() {
         Ok(ctx) => ctx,
         Err(_) if call.supported && engine::recover_offline_cwd(&call.cwd)? => discover()?,
         Err(_) if !call.supported && mutation => bail!(
@@ -331,7 +331,7 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
     ctx.git.scoped(|| {
         if subcommand != "worktree" {
             if call.supported {
-                engine::recover_entry(&ctx)?;
+                engine::recover_entry_at(&ctx, &admin)?;
             }
             return pass();
         }
