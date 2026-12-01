@@ -726,9 +726,33 @@ fn finish(
 }
 
 pub fn ensure_ready(c: &GitContext, p: &Path, level: ReadyLevel) -> Result<WorkspaceHandle> {
-    let mut w = require(c, p)?;
-    let _guard = exclusive(c, &w.path)?;
-    w = require(c, p)?;
+    let path = normalized(c, p)?;
+    let _guard = exclusive(c, &path)?;
+    let w = require(c, &path)?;
+    ready_locked(c, w, level)
+}
+
+/// Prepare this allocation only while it still owns its path. A delayed
+/// agent replay must not initialize a subsequent workspace at the same path.
+pub fn ensure_allocation_ready(
+    c: &GitContext,
+    expected: &WorkspaceHandle,
+    level: ReadyLevel,
+) -> Result<WorkspaceHandle> {
+    let _guard = exclusive(c, &expected.path)?;
+    let w = require(c, &expected.path)?;
+    ensure!(
+        w.workspace_id == expected.workspace_id && w.generation == expected.generation,
+        "workspace changed since agent allocation"
+    );
+    ready_locked(c, w, level)
+}
+
+fn ready_locked(
+    c: &GitContext,
+    mut w: WorkspaceHandle,
+    level: ReadyLevel,
+) -> Result<WorkspaceHandle> {
     lifecycle::health(c, &w)?;
     finish(c, &mut w, level, &())?;
     Ok(w)
@@ -793,7 +817,11 @@ pub fn recover_offline_cwd(cwd: &Path) -> Result<bool> {
         {
             continue;
         }
-        let b = fs::read(entry.path())?;
+        let b = match fs::read(entry.path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         let common = Path::new(OsStr::from_bytes(&b));
         if !common.is_dir() {
             continue;

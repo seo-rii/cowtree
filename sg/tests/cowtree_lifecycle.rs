@@ -1137,3 +1137,19 @@ fn plain_enable_uses_git_readiness_with_a_previous_personal_grant() {
     assert_eq!(added["environment_requested"], false);
     assert!(marker.with_file_name("bun-policy.json").is_file());
 }
+
+#[test]
+fn delayed_readiness_cannot_prepare_a_replacement_at_the_same_path() {
+    let root = fixture();
+    let old: WorkspaceHandle =
+        serde_json::from_value(report(&root, &["add", "-b", "old", "../reuse"])).unwrap();
+    ok(cli(&root, &["remove", "../reuse"]).output().unwrap());
+    let current = report(&root, &["add", "-b", "new", "../reuse"]);
+    let c = GitContext::discover(&root.0.join("repo")).unwrap();
+    let error = engine::ensure_allocation_ready(&c, &old, ReadyLevel::Environment).unwrap_err();
+    assert!(
+        error.to_string().contains("changed since agent allocation"),
+        "{error:#}"
+    );
+    assert_eq!(report(&root, &["status", "../reuse"])[0], current);
+}

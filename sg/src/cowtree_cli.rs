@@ -268,7 +268,7 @@ fn hook() -> Result<i32> {
                 "enable cowtree in the hook repository first"
             );
             let w = if let Some(w) = previous_hook_workspace(&c, &record)? {
-                engine::ensure_ready(&c, &w.path, engine::default_level(&c)?)?
+                engine::ensure_allocation_ready(&c, &w, engine::default_level(&c)?)?
             } else {
                 let id = uuid::Uuid::new_v4().to_string();
                 let root = engine::git_path(c.command().args(["rev-parse", "--show-toplevel"]))?;
