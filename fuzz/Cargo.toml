@@ -1,0 +1,32 @@
+[package]
+name = "cowtree-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+simgit-cli = { path = "../sg" }
+
+[[bin]]
+name = "add_path"
+path = "fuzz_targets/add_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "workspace_manifest"
+path = "fuzz_targets/workspace_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+resolver = "2"

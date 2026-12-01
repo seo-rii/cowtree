@@ -1,0 +1,1 @@
+{"schema":1,"workspace_id":"a","repo_id":"b","generation":1,"path":"/tmp/ws","git_admin_dir":"/repo/.git/worktrees/ws","backend":"checkout","lifecycle":"ready","git_readiness":"ready","environment_readiness":"pending","manager_lock":false,"creation_operation":"c","operation_id":"c","environment_requested":false}
