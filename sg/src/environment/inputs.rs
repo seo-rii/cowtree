@@ -99,46 +99,63 @@ fn hash(bytes: &[u8]) -> String {
     crate::journal::hex(&Sha256::digest(bytes))
 }
 
-// Read lockfile metadata through Bun's JSONC loader. The fixed script runs
-// outside the repository, with config, automatic environment files and preload
-// options disabled. The executable comes from the user's absolute PATH.
-fn runtime(bun: &Path, lock: &Path) -> Result<Value> {
-    const PROBE: &str = r#"
-const info = {versions:process.versions, arch:process.arch, os:process.platform,
-    libc:process.report.getReport().header.glibcVersionRuntime ?? "musl/unknown"};
-if (process.argv[1] === "text") {
-    const contents = require("node:fs").readFileSync(0);
-    const lock = (await import("data:application/json;base64," + contents.toString("base64"),
-        {with:{type:"jsonc"}})).default;
-    info.workspaces = Object.keys(lock.workspaces ?? {});
-    info.kit = Object.values(lock.packages ?? {}).filter(x =>
-        typeof x[0] === "string" && x[0].startsWith("@sveltejs/kit@"))
-        .map(x => [x[0], x.find(v => typeof v === "string" && /^sha(256|384|512)-/.test(v)) ?? null]);
-
-    info.external = Object.values(lock.packages ?? {}).some(x => typeof x[0] !== "string" ||
-        /@(?:file:|link:|folder:|\.\.?\/|\/)/.test(x[0]));
-    info.unsealed = Object.values(lock.packages ?? {}).some(x =>
-        !x[0].includes("@workspace:") && !x.some(v => typeof v === "string" && /^sha(256|384|512)-/.test(v)));
-}
-console.log(JSON.stringify(info))"#;
+// Query the installed runtime outside the project. The lock itself is data:
+// parse its existing bytes without making a path or module specifier from them.
+fn runtime(bun: &Path, text_lock: Option<&[u8]>) -> Result<Value> {
+    const PROBE: &str = r#"console.log(JSON.stringify({versions:process.versions,
+        arch:process.arch, os:process.platform,
+        libc:process.report.getReport().header.glibcVersionRuntime ?? "musl/unknown"}))"#;
     let out = Command::new(bun)
         .env_clear()
         .envs(base_env())
         .current_dir("/")
-        .args(["--no-env-file", "--config=/dev/null", "-e", PROBE, "--"])
-        .arg(if lock.ends_with("bun.lock") {
-            "text"
-        } else {
-            "binary"
-        })
-        .stdin(fs::File::open(lock)?)
+        .args(["--no-env-file", "--config=/dev/null", "-e", PROBE])
         .output()?;
     ensure!(
         out.status.success(),
-        "cannot read Bun runtime or frozen lock metadata with {}",
+        "cannot query Bun runtime {}",
         bun.display()
     );
-    Ok(serde_json::from_slice(&out.stdout)?)
+    let mut info: Value = serde_json::from_slice(&out.stdout)?;
+    if let Some(bytes) = text_lock {
+        let lock: Value =
+            serde_json_lenient::from_slice(bytes).context("parse bun.lock as JSONC")?;
+        let workspaces = lock["workspaces"]
+            .as_object()
+            .context("invalid bun.lock workspace map")?;
+        info["workspaces"] = serde_json::json!(workspaces.keys().collect::<Vec<_>>());
+        let packages = lock["packages"]
+            .as_object()
+            .context("invalid bun.lock package map")?;
+        let mut kits = Vec::new();
+        let mut external = false;
+        let mut unsealed = false;
+        for value in packages.values() {
+            let row = value
+                .as_array()
+                .context("invalid bun.lock package record")?;
+            let resolution = row
+                .first()
+                .and_then(Value::as_str)
+                .context("missing bun.lock resolution")?;
+            let integrity = row.iter().filter_map(Value::as_str).find(|s| {
+                ["sha256-", "sha384-", "sha512-"]
+                    .iter()
+                    .any(|prefix| s.starts_with(prefix))
+            });
+            if resolution.starts_with("@sveltejs/kit@") {
+                kits.push((resolution, integrity));
+            }
+            external |= ["@file:", "@link:", "@folder:", "@../", "@./", "@/"]
+                .iter()
+                .any(|pattern| resolution.contains(pattern));
+            unsealed |= !resolution.contains("@workspace:") && integrity.is_none();
+        }
+        info["kit"] = serde_json::json!(kits);
+        info["external"] = external.into();
+        info["unsealed"] = unsealed.into();
+    }
+    Ok(info)
 }
 
 fn lifecycle(name: &str) -> bool {
@@ -175,7 +192,7 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
     let lock_bytes = safe_read(&project, Path::new(lock))
         .context("a frozen bun.lock or bun.lockb is required")?;
     let lock_digest = hash(&lock_bytes);
-    let info = runtime(&bun, &project.join(lock))?;
+    let info = runtime(&bun, (lock == "bun.lock").then_some(lock_bytes.as_slice()))?;
     ensure!(
         info["external"] != true,
         "file/link dependencies require a locally verified adapter"

@@ -51,6 +51,12 @@ fn bun_fixture() -> Result<()> {
     )?;
     fs::write(repo.join(".gitignore"), "node_modules\n.svelte-kit\n")?;
     run(&repo, "bun", &["install", "--lockfile-only"])?;
+    use std::io::Write;
+    let mut lockfile = fs::OpenOptions::new()
+        .append(true)
+        .open(repo.join("bun.lock"))?;
+    writeln!(lockfile, "// {}", "large-lock-regression".repeat(600))?;
+    drop(lockfile);
     run(&repo, "git", &["add", "."])?;
     run(
         &repo,
