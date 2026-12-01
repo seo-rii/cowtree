@@ -13,7 +13,7 @@ fn checkout_hook_uses_the_target_cwd_and_git_command_configuration() {
     let hook = f.repo.join(".git/hooks/post-checkout");
     fs::write(
         &hook,
-        b"#!/bin/sh\nset -eu\ntest \"$GIT_PREFIX\" = sub/\ntest -z \"${GIT_DIR+x}\"\ntest -z \"${GIT_WORK_TREE+x}\"\ngit -C \"$OTHER\" config --local test.checkout \"$(git config test.profile)\"\nprintf '%s\\n' \"$2\" >> seen\n",
+        b"#!/bin/sh\nset -eu\ntest \"$(git config --bool test.flag)\" = true\ntest \"$(git config --bool test.empty)\" = false\ntest \"$GIT_PREFIX\" = sub/\ntest -z \"${GIT_DIR+x}\"\ntest -z \"${GIT_WORK_TREE+x}\"\ngit -C \"$OTHER\" config --local test.checkout \"$(git config pair.a=b.value)\"\nprintf '%s\\n' \"$2\" >> seen\n",
     ).unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     for (i, mut git) in [f.cmd(&f.original), f.shim()].into_iter().enumerate() {
@@ -26,7 +26,11 @@ fn checkout_hook_uses_the_target_cwd_and_git_command_configuration() {
             .args([
                 "-c",
                 "test.unrelated=true",
-                "--config-env=test.profile=PROFILE",
+                "--config-env=pair.a=b.value=PROFILE",
+                "-c",
+                "test.flag",
+                "-c",
+                "test.empty=",
                 "worktree",
                 "add",
                 "--detach",
@@ -131,8 +135,25 @@ fn post_checkout_matches_native_for_configured_hooks_and_shebangless_files() {
         ]);
     }
     f.git(["config", "hook.disabled.enabled", "false"]);
+    // A simple configured program can share a name with a shell builtin.
+    let commands = f.root.join("hook-bin");
+    fs::create_dir(&commands).unwrap();
+    let executable = commands.join("true");
+    fs::write(
+        &executable,
+        b"#!/bin/sh\nprintf 'external:%s\\n' \"$3\" >> hook-order\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    f.git(["config", "hook.executable.event", "post-checkout"]);
+    f.git(["config", "hook.executable.command", "true"]);
+    let path = std::env::join_paths(
+        std::iter::once(commands).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
     for (num, git) in [&f.original, &f.root.join("bin/git")].iter().enumerate() {
         ok(f.cmd(git)
+            .env("PATH", &path)
             .args(["worktree", "add", "--detach"])
             .arg(f.root.join(format!("hooks{num}"))));
     }
@@ -154,7 +175,7 @@ fn post_checkout_matches_native_for_configured_hooks_and_shebangless_files() {
                 .lines()
                 .map(|l| l.split(':').next().unwrap())
                 .collect::<Vec<_>>(),
-            ["first", "last", "file"]
+            ["first", "last", "external", "file"]
         );
     }
 }

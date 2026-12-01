@@ -121,6 +121,20 @@ fn checked_bytes(value: &serde_json::Value) -> Result<OsString> {
     Ok(OsString::from_vec(bytes))
 }
 
+// Git's GIT_CONFIG_PARAMETERS encoding quotes the key and value separately.
+// A key followed by an unquoted equals denotes an implicit Boolean.
+fn quote_config_parameter(out: &mut Vec<u8>, value: &[u8]) {
+    out.push(b'\'');
+    for &byte in value {
+        if matches!(byte, b'\'' | b'!') {
+            out.extend_from_slice(&[b'\'', b'\\', byte, b'\'']);
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<GitRunner>> = const { RefCell::new(None) };
 }
@@ -205,31 +219,36 @@ impl GitRunner {
                     true,
                 ),
             };
-            let mut value = pair.to_owned();
-            if indirect {
+            // Git splits -c at its first equals. --config-env uses the last
+            // equals so the configuration subsection can itself contain '='.
+            let (key, value) = if indirect {
                 let pos = pair
                     .iter()
                     .rposition(|&b| b == b'=')
                     .context("missing Git config environment name")?;
-                value.truncate(pos + 1);
-                value.extend(
-                    env::var_os(OsStr::from_bytes(&pair[pos + 1..]))
-                        .context("missing Git configuration environment variable")?
-                        .as_bytes(),
-                );
-            }
+                (
+                    &pair[..pos],
+                    Some(
+                        env::var_os(OsStr::from_bytes(&pair[pos + 1..]))
+                            .context("missing Git configuration environment variable")?,
+                    ),
+                )
+            } else if let Some(pos) = pair.iter().position(|&b| b == b'=') {
+                (
+                    &pair[..pos],
+                    Some(OsString::from_vec(pair[pos + 1..].to_owned())),
+                )
+            } else {
+                (pair, None)
+            };
             if !parameters.is_empty() {
                 parameters.push(b' ');
             }
-            parameters.push(b'\'');
-            for byte in value {
-                if byte == b'\'' {
-                    parameters.extend_from_slice(b"'\\''");
-                } else {
-                    parameters.push(byte);
-                }
+            quote_config_parameter(&mut parameters, key);
+            parameters.push(b'=');
+            if let Some(value) = value {
+                quote_config_parameter(&mut parameters, value.as_bytes());
             }
-            parameters.push(b'\'');
         }
         child.env("GIT_CONFIG_PARAMETERS", OsString::from_vec(parameters));
         Ok(())

@@ -54,13 +54,20 @@ pub(crate) fn run(git: &GitRunner, invoking: &Path, destination: &Path, head: &s
                     .stdout
                     .strip_suffix(&[0])
                     .context("invalid post-checkout command")?;
-                // Git's configured command is shell code. Hook arguments remain
-                // separate argv, including in the case of a compound command.
-                let mut script = OsString::from_vec(command.to_owned());
-                script.push(" \"$@\"");
-                let mut shell = Command::new("/bin/sh");
-                shell.arg("-c").arg(script).arg(OsStr::from_bytes(command));
-                programs.push(shell);
+                // Git's prepare_shell_cmd execs a simple program through PATH.
+                // A shell is needed only for its recognized metacharacters.
+                if command
+                    .iter()
+                    .any(|c| b"|&;<>()$`\\\"' \t\n*?[#~=%".contains(c))
+                {
+                    let mut script = OsString::from_vec(command.to_owned());
+                    script.push(" \"$@\"");
+                    let mut shell = Command::new("/bin/sh");
+                    shell.arg("-c").arg(script).arg(OsStr::from_bytes(command));
+                    programs.push(shell);
+                } else {
+                    programs.push(Command::new(OsStr::from_bytes(command)));
+                }
             }
         } else {
             ensure!(
