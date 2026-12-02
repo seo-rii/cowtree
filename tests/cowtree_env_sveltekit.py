@@ -61,6 +61,12 @@ def exercise(binary, root, custom_out_dir=False):
         routes = "app/pages"
         files[routes + "/+page.svelte"] = files.pop("src/routes/+page.svelte")
         files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages",params:"app/matchers"}}};'
+        # Kit 2.48 does not add a customized matcher directory to Vite's
+        # serving allowlist. The client imports this module during hydration.
+        files["vite.config.js"] = (
+            "import {sveltekit} from '@sveltejs/kit/vite'; import {fileURLToPath} from 'node:url'; "
+            "export default {plugins:[sveltekit()],server:{fs:{allow:[fileURLToPath(new URL('./app/matchers',import.meta.url))]}}};"
+        )
         files["tsconfig.json"] = files["tsconfig.json"].replace(".svelte-kit", "custom-kit")
         files[".gitignore"] += "custom-kit\n.env.*.local\n"
         files["app/matchers/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
