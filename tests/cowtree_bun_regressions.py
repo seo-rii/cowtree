@@ -203,6 +203,30 @@ def frozen_workspace_inputs(binary, root):
     run("bun", "install", "--frozen-lockfile", "--backend", "copyfile", cwd=target, ok=False)
     assert json.loads(run(binary, "--json", "status", target).stdout)[0]["environment_readiness"] == "stale"
     assert b"missing from the frozen lockfile" in run(binary, "prepare", target, ok=False).stderr
+    # Bun brace alternatives are not Git pathspec syntax. Nested alternatives
+    # must detect a new package without trying to parse unrelated fixtures.
+    manifest = json.loads((repo / "package.json").read_text())
+    manifest["workspaces"] = ["{packages,{apps,tools}}/*"]
+    (repo / "package.json").write_text(json.dumps(manifest))
+    run("bun", "install", "--lockfile-only")
+    run("git", "add", "package.json", "bun.lock")
+    run("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "brace workspaces")
+    run(binary, "enable", "--preset", "bun-sveltekit")
+    brace = root / "brace"
+    run(binary, "add", "--detach", brace)
+    bogus = brace / "fixtures/broken/package.json"
+    bogus.parent.mkdir(parents=True)
+    bogus.write_text("{ broken")
+    assert json.loads(run(binary, "--json", "status", brace).stdout)[0]["environment_readiness"] == "ready"
+    extra = brace / "apps/new/package.json"
+    extra.parent.mkdir(parents=True)
+    extra.write_text('{"name":"new-workspace","version":"1.0.0"}')
+    run("bun", "install", "--frozen-lockfile", "--backend", "copyfile", cwd=brace, ok=False)
+    assert json.loads(run(binary, "--json", "status", brace).stdout)[0]["environment_readiness"] == "stale"
+    assert b"missing from the frozen lockfile" in run(binary, "prepare", brace, ok=False).stderr
+    extra.unlink()
+    run("bun", "install", "--frozen-lockfile", "--backend", "copyfile", cwd=brace)
+    run(binary, "prepare", brace)
     print("PASS: Bun PATH lookup, umask-specific snapshots, and ignored declared workspaces")
 
 

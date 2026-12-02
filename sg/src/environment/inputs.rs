@@ -9,9 +9,10 @@ use std::{
     env,
     ffi::{CString, OsStr, OsString},
     fs,
+    io::Write,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 pub(super) struct Inputs {
@@ -187,6 +188,72 @@ fn has_config(path: &Path) -> Result<bool> {
     }
 }
 
+// Git's pathspec glob does not implement Bun's brace alternatives. Match such
+// declarations with the installed Bun on data from Git, outside the checkout.
+// The probe neither traverses paths from patterns nor loads project code.
+fn check_bun_globs(
+    project: &Path,
+    bun: &Path,
+    patterns: &[&str],
+    locked: &std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
+    let mut candidates = Vec::new();
+    for manifest in files(
+        project,
+        &[
+            "ls-files",
+            "-co",
+            "--exclude=node_modules/",
+            "-z",
+            "--",
+            ":(glob)**/package.json",
+        ],
+    )? {
+        let dir = manifest.parent().unwrap();
+        if !locked.contains(dir) && project.join(&manifest).is_file() {
+            candidates.push(
+                dir.to_str()
+                    .context("non-UTF8 workspace candidate")?
+                    .to_owned(),
+            );
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    const CHECK: &str = r#"const [patterns, dirs] = JSON.parse(await Bun.stdin.text());
+        const include = [], exclude = [];
+        for (const p of patterns) {
+            const negative = p.startsWith("!");
+            const glob = new Bun.Glob((negative ? p.slice(1) : p).replace(/^(?:\.\/)+|\/+$/g, ""));
+            (negative ? exclude : include).push(glob);
+        }
+        console.log(JSON.stringify(dirs.find(d => include.some(g => g.match(d)) && !exclude.some(g => g.match(d))) ?? null));"#;
+    let mut child = Command::new(bun)
+        .env_clear()
+        .envs(base_env())
+        .current_dir("/")
+        .args(["--no-env-file", "--config=/dev/null", "-e", CHECK])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("missing Bun probe input")?;
+    let data = serde_json::to_vec(&(patterns, candidates))?;
+    let written = stdin.write_all(&data);
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "could not match declared Bun workspaces"
+    );
+    written?;
+    let extra: Option<String> = serde_json::from_slice(&out.stdout)?;
+    if let Some(dir) = extra {
+        bail!("workspace {dir}/package.json is missing from the frozen lockfile");
+    }
+    Ok(())
+}
+
 pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
     load_with_local_configs(common, project, &BTreeMap::new())
 }
@@ -291,9 +358,16 @@ pub(super) fn load_with_local_configs(
             .as_array()
             .or_else(|| declared["packages"].as_array())
             .context("invalid workspace definition")?;
+        let patterns = patterns
+            .iter()
+            .map(|value| value.as_str().context("invalid workspace pattern"))
+            .collect::<Result<Vec<_>>>()?;
+        let uses_braces = patterns.iter().any(|pattern| pattern.contains(['{', '}']));
+        if uses_braces {
+            check_bun_globs(&project, &bun, &patterns, &workspaces)?;
+        }
         let mut args = vec![];
-        for value in patterns {
-            let pattern = value.as_str().context("invalid workspace pattern")?;
+        for pattern in patterns.into_iter().filter(|_| !uses_braces) {
             let (magic, pattern) = pattern
                 .strip_prefix('!')
                 .map_or(("glob", pattern), |p| ("exclude,glob", p));
