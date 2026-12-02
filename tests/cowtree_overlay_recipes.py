@@ -140,13 +140,38 @@ def check(binary, root):
 
         # Remote guessing belongs to Git. An incompatible inferred HEAD
         # retains the registration and cannot switch to a native checkout.
+        env.pop("GIT_CONFIG_NOSYSTEM", None)  # permit replay with the same plain Git context
         git("remote", "add", "fixture", str(repo))
-        git("update-ref", "refs/remotes/fixture/from-remote", "HEAD")
         git("config", "worktree.guessRemote", "true")
-        run(shim, "worktree", "add", root / "from-remote", ok=False)
-        assert git("rev-parse", "HEAD", cwd=root / "from-remote") == git("rev-parse", "HEAD")
-        assert not (root / "from-remote/layer/.wh.entry").exists()
-        assert not os.path.ismount(root / "from-remote")
+        calls = root / "remote-hook-calls"
+        env["COWTREE_TEST_HOOK_LOG"] = str(calls)
+        checkout_hook = repo / ".git/hooks/post-checkout"
+        checkout_hook.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" >> "$COWTREE_TEST_HOOK_LOG"\n')
+        checkout_hook.chmod(0o755)
+        for name in ("from-remote", "from-remote-eject"):
+            git("update-ref", "refs/remotes/fixture/" + name, "HEAD")
+            run(shim, "worktree", "add", root / name, ok=False)
+            assert git("rev-parse", "HEAD", cwd=root / name) == git("rev-parse", "HEAD")
+            assert not (root / name / "layer/.wh.entry").exists()
+            assert not os.path.ismount(root / name)
+        assert not calls.exists()
+        retained = root / "from-remote-eject"
+        (retained / "user-note").write_text("my notes")
+        run(binary, "eject", retained)
+        assert (retained / "user-note").read_text() == "my notes"
+        assert git("branch", "--show-current", cwd=retained).strip() == b"from-remote-eject"
+
+        target = root / "from-remote"
+        old_admin = git("rev-parse", "--absolute-git-dir", cwd=target)
+        (repo / ".cowtree.toml").write_text('version=1\n[workspace]\nbackend="git-checkout"\n')
+        run(binary, "repair")
+        run(binary, "repair")
+        assert git("rev-parse", "--absolute-git-dir", cwd=target) == old_admin
+        assert (target / "layer/.wh.entry").read_bytes() == b"whiteout name"
+        assert calls.read_text().splitlines() == [str(target)]
+        run(shim, "worktree", "remove", target)
+        assert not target.exists()
+        assert git("show-ref", "--verify", "refs/heads/from-remote")
     finally:
         for item in root.iterdir():
             if os.path.ismount(item):

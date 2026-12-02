@@ -140,6 +140,27 @@ pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
                     }
                     complete_create(c, &mut w, &())?;
                 }
+                "backend_unavailable" => {
+                    verify_unmaterialized(c, &w)?;
+                    ensure!(w.replayable, "CWT_RECOVERY_REQUIRED use cowtree eject to retain the unpopulated checkout with its original Git configuration");
+                    let origin =
+                        GitContext::from_runner(c.git.clone(), &w.hook_invocation_cwd, &[])?;
+                    ensure!(
+                        origin.common_dir == c.common_dir,
+                        "original checkout context changed"
+                    );
+                    let level = if w.environment_requested {
+                        ReadyLevel::Environment
+                    } else {
+                        ReadyLevel::Git
+                    };
+                    if crate::project::backend_for_request(&origin, level)?.as_deref()
+                        == Some("git-checkout")
+                    {
+                        w.backend = "git-checkout".into();
+                    }
+                    complete_create(c, &mut w, &())?;
+                }
                 "removing" => resume_removal(c, &mut w)?,
                 phase if phase.starts_with("eject_") => conversion::resume(c, &mut w)?,
                 "hook_finished" | "environment_preparing" => {

@@ -939,12 +939,25 @@ fn overlay_source_compatible(
         .any(|part| part.starts_with(b".wh.")))
 }
 
+/// Check the actual linked checkout's config and tree before pinning layers.
+pub(crate) fn registered_source_compatible(
+    target: &Path,
+    backend: &str,
+    head: &str,
+) -> Result<bool> {
+    let repo = discover_repo(target)?;
+    Ok(cow::recipe_cacheable(&repo)?
+        && (backend != "overlay"
+            || overlay_source_compatible(target, target, Some(head.as_ref()))?))
+}
+
 /// Materialize only after Git allocated the actual HEAD, admin and final path.
 /// A partial failure retains the registered path. Replaying a hard reset over
 /// a partly populated worktree would overwrite edits made during the failure.
 pub(crate) fn materialize_registered(
     target: &Path,
     requested: &str,
+    expected_head: &str,
     deps: Option<&Path>,
     backend_required: bool,
 ) -> Result<String> {
@@ -953,28 +966,12 @@ pub(crate) fn materialize_registered(
         "CWT_RECOVERY_REQUIRED: {} already contains files",
         target.display()
     );
-    if requested == "git-checkout" {
-        populate_git(target, &[], destination_index_hook(target, None)?)?;
-        return Ok(requested.to_owned());
-    }
     let repo = discover_repo(target)?;
     let actual = git_path_output(target, ["rev-parse", "HEAD"])?;
-    if !cow::recipe_cacheable(&repo)?
-        || (requested == "overlay"
-            && !overlay_source_compatible(target, target, Some(actual.as_ref()))?)
-    {
-        anyhow::ensure!(
-            !backend_required,
-            "CWT_CAPABILITY_UNAVAILABLE: {requested} cannot materialize registered HEAD {actual} at {}",
-            target.display()
-        );
-        populate_git(
-            target,
-            &[],
-            destination_index_hook(target, Some(&repo.common_git_dir))?,
-        )?;
-        return Ok("git-checkout".into());
-    }
+    anyhow::ensure!(
+        actual == expected_head,
+        "CWT_RECOVERY_REQUIRED registered HEAD changed before materialization"
+    );
     match requested {
         "cow-clone" => populate_clone(&repo, target, &actual, &[])?,
         "overlay" => {

@@ -227,6 +227,7 @@ pub(crate) fn print_path(path: &Path) -> std::io::Result<()> {
 
 pub(crate) use add::{
     environment_backend, materialize_registered, registered_backend, registered_backend_for,
+    registered_source_compatible,
 };
 pub(crate) use overlay::{
     deactivate_registered, healthy_registered, registered_upper, repair_registered,

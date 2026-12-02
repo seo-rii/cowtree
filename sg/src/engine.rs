@@ -568,6 +568,25 @@ fn adopt_registration(
     stage(c, w, "git_registered", events)
 }
 
+/// An unavailable checkout can be released without converting a mount only
+/// while its Git registration is intact and no managed layer was acquired.
+fn verify_unmaterialized(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    verify_registration(c, w)?;
+    ensure!(
+        w.source_snapshot.is_none()
+            && w.dependency_lower.is_none()
+            && [
+                "simgit-overlay",
+                "cowtree-source",
+                "cowtree-dependency-lower"
+            ]
+            .iter()
+            .all(|name| missing_entry(&w.git_admin_dir.join(name)).unwrap_or(false)),
+        "CWT_RECOVERY_REQUIRED registered checkout already owns materialization state"
+    );
+    Ok(())
+}
+
 fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSink) -> Result<()> {
     verify_registration(c, w)?;
     ensure!(
@@ -584,6 +603,28 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
             "CWT_RECOVERY_REQUIRED partial checkout retained at {}",
             w.path.display()
         );
+        if w.backend != "git-checkout"
+            && !worktree::registered_source_compatible(
+                &w.path,
+                &w.backend,
+                w.head_at_creation
+                    .as_deref()
+                    .context("missing registered HEAD")?,
+            )?
+        {
+            if w.backend_required {
+                verify_unmaterialized(c, w)?;
+                stage(c, w, "backend_unavailable", events)?;
+                bail!("CWT_CAPABILITY_UNAVAILABLE: {} cannot materialize the registered HEAD at {:?}; set workspace.backend to git-checkout and run cowtree repair, or run cowtree eject to retain the unpopulated registration", w.backend, w.path);
+            }
+            let reason = format!(
+                "registered checkout requires native Git instead of {}",
+                w.backend
+            );
+            eprintln!("cowtree: {reason}");
+            w.degraded_reason = Some(reason);
+            w.backend = "git-checkout".into();
+        }
         stage(c, w, "materializing", events)?;
         if w.backend == "git-checkout" {
             success(
@@ -616,6 +657,9 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
             let selected = worktree::materialize_registered(
                 &w.path,
                 &w.backend,
+                w.head_at_creation
+                    .as_deref()
+                    .context("missing registered HEAD")?,
                 lower.as_ref().map(|(_, path)| path.as_path()),
                 w.backend_required,
             )?;
