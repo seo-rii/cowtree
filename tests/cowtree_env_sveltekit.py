@@ -56,6 +56,8 @@ def exercise(binary, root, custom_out_dir=False):
     }
     routes = "src/routes"
     if custom_out_dir:
+        env["PUBLIC_COWTREE_FIXTURE"] = "example"
+        files["src/env-check.ts"] = "export {PUBLIC_COWTREE_FIXTURE} from '$env/static/public';"
         routes = "app/pages"
         files[routes + "/+page.svelte"] = files.pop("src/routes/+page.svelte")
         files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages"}}};'
@@ -108,9 +110,13 @@ def exercise(binary, root, custom_out_dir=False):
         assert generated.is_file()
         ambient = target / "custom-kit/ambient.d.ts"
         ambient.unlink()
+        tsc = target / "node_modules/.bin/tsc"
+        broken = subprocess.run([tsc, "--noEmit"], cwd=target, env=env, capture_output=True)
+        assert broken.returncode and b"$env/static/public" in broken.stdout, broken
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         run(binary, "prepare", target)
         assert ambient.is_file()
+        run(tsc, "--noEmit", cwd=target)
         shop = target / routes / "shop" / "+page.svelte"
         shop.parent.mkdir()
         shop.write_text("<h1>Shop</h1>")
