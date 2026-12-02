@@ -484,8 +484,7 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
         git_admin_dir: PathBuf::new(),
         hook_invocation_cwd: c.cwd.clone(),
         backend: plan.backend,
-        backend_required: plan.backend_request.is_some()
-            || std::env::var_os("SIMGIT_POPULATE").is_some(),
+        backend_required: plan.backend_request.is_some(),
         lifecycle: String::new(),
         git_readiness: "pending".into(),
         environment_readiness: "pending".into(),

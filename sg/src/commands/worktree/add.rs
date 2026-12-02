@@ -221,6 +221,21 @@ pub(super) fn refuse_occupied(target: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn environment_backend() -> Result<Option<&'static str>> {
+    let Some(value) = std::env::var_os("SIMGIT_POPULATE") else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .context("SIMGIT_POPULATE requires a backend name")?;
+    match value.to_ascii_lowercase().as_str() {
+        "checkout" | "git-checkout" => Ok(Some("git-checkout")),
+        "reflink" | "cow" | "cow-clone" => Ok(Some("cow-clone")),
+        "overlay" => Ok(Some("overlay")),
+        _ => bail!("unknown SIMGIT_POPULATE={value} (use reflink, overlay, or checkout)"),
+    }
+}
+
 /// Choose how to populate the worktree. Prefers per-file reflink, then
 /// fuse-overlayfs, then a plain checkout. `SIMGIT_POPULATE` (reflink | overlay |
 /// checkout) forces a specific mode and errors if it is unavailable.
@@ -229,9 +244,8 @@ pub(super) fn select_populate_mode(
     target_parent: &Path,
     require_cow: bool,
 ) -> Result<PopulateMode> {
-    if std::env::var("SIMGIT_POPULATE")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "checkout" | "git-checkout"))
-    {
+    let forced = environment_backend()?;
+    if forced == Some("git-checkout") {
         anyhow::ensure!(
             !require_cow,
             "SIMGIT_POPULATE=checkout conflicts with --require-cow"
@@ -240,17 +254,13 @@ pub(super) fn select_populate_mode(
     }
     if !cow::recipe_cacheable(repo)? {
         anyhow::ensure!(
-            !require_cow
-                && !matches!(
-                    std::env::var("SIMGIT_POPULATE").as_deref(),
-                    Ok("overlay" | "reflink" | "cow" | "cow-clone")
-                ),
+            !require_cow && forced.is_none(),
             "CWT_CAPABILITY_UNAVAILABLE: checkout recipe requires Git"
         );
         return Ok(PopulateMode::GitCheckout);
     }
-    if let Ok(forced) = std::env::var("SIMGIT_POPULATE") {
-        return match forced.to_lowercase().as_str() {
+    if let Some(forced) = forced {
+        return match forced {
             "reflink" | "cow" | "cow-clone" => {
                 if cow::clone_supported(&repo.common_git_dir, target_parent)? {
                     Ok(PopulateMode::CowClone)
@@ -265,13 +275,7 @@ pub(super) fn select_populate_mode(
                     bail!("SIMGIT_POPULATE=overlay but fuse-overlayfs is not installed or its mount probe failed")
                 }
             }
-            "checkout" | "git-checkout" => {
-                if require_cow {
-                    bail!("SIMGIT_POPULATE=checkout conflicts with --require-cow");
-                }
-                Ok(PopulateMode::GitCheckout)
-            }
-            other => bail!("unknown SIMGIT_POPULATE={other} (use reflink, overlay, or checkout)"),
+            _ => unreachable!("checkout was already selected"),
         };
     }
 
@@ -811,7 +815,7 @@ fn record_source(target: &Path, tree: &Path) -> Result<()> {
 
 /// Select against the destination volume before registering any Git worktree.
 pub(crate) fn registered_backend(cwd: &Path, target: &Path) -> Result<&'static str> {
-    registered_backend_for(cwd, target, "auto", None)
+    registered_backend_for(cwd, target, environment_backend()?.unwrap_or("auto"), None)
 }
 
 pub(crate) fn registered_backend_for(
@@ -892,9 +896,7 @@ pub(super) fn select_checkout_mode(
         && !overlay_source_compatible(&repo.top_level, target, start)?
     {
         anyhow::ensure!(
-            !require_cow
-                && !std::env::var("SIMGIT_POPULATE")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("overlay")),
+            !require_cow && environment_backend()? != Some("overlay"),
             "CWT_CAPABILITY_UNAVAILABLE: destination or source paths are unsupported by overlay"
         );
         return Ok(PopulateMode::GitCheckout);

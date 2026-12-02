@@ -529,3 +529,49 @@ fn checkout_hook_can_source_the_selected_gits_shell_helpers() {
         assert!(outputs[0].starts_with(b"loaded\n"));
     }
 }
+
+#[test]
+fn required_environment_backend_is_checked_before_override_and_bare_registration() {
+    let f = Fixture::new();
+    f.configure();
+    let bare = f.root.join("bare");
+    ok(f.cmd(&f.original)
+        .args(["clone", "-q", "--bare", "."])
+        .arg(&bare));
+    ok(f.cmd(env!("CARGO_BIN_EXE_cowtree"))
+        .current_dir(&bare)
+        .arg("enable"));
+    for (index, backend) in ["OVERLAY", "CoW", "REFLINK"].iter().enumerate() {
+        for (cwd, globals) in [
+            (&f.repo, &["-c", "core.autocrlf=false"][..]),
+            (&bare, &[][..]),
+        ] {
+            let target = f.root.join(format!("required-{index}"));
+            let output = f
+                .shim()
+                .current_dir(cwd)
+                .env("SIMGIT_POPULATE", backend)
+                .args(globals)
+                .args(["worktree", "add", "--detach"])
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(!output.status.success() && !target.exists());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("CWT_CAPABILITY_UNAVAILABLE"));
+        }
+    }
+    let result = f
+        .shim()
+        .env("SIMGIT_POPULATE", "CHECKOUT")
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "worktree",
+            "add",
+            "--detach",
+            "../checkout",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}

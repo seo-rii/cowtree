@@ -267,7 +267,10 @@ pub(crate) fn level_for_run(c: &GitContext, previously_environment: bool) -> Res
 }
 
 pub(crate) fn backend_for_request(c: &GitContext, level: ReadyLevel) -> Result<Option<String>> {
-    Ok(policy(c, Some(level), false)?.backend)
+    if let Some(backend) = policy(c, Some(level), false)?.backend {
+        return Ok(Some(backend));
+    }
+    Ok(crate::commands::worktree::environment_backend()?.map(str::to_owned))
 }
 
 #[cfg(test)]
