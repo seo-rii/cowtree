@@ -49,7 +49,8 @@ in a different namespace reports the conflict and preserves the layers.
 From the main checkout, status reports an unmounted ready overlay as
 offline. For a missing linked checkout or admin directory, status reports
 `registration_missing`. If another registration occupies the path, it
-reports `registration_changed`. Both observations keep the recorded
+reports `registration_changed`. An inaccessible parent is reported as
+`registration_unavailable` on that workspace. These observations keep the recorded
 workspace identity and report Git readiness as `unavailable`.
 After an external Git removal, repair marks an ordinary checkout or clone
 `externally_removed` when its path and admin entry are both absent and

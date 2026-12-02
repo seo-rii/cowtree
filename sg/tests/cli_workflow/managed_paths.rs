@@ -159,3 +159,33 @@ fn repair_keeps_partial_or_replaced_registrations_and_their_files() {
     assert_eq!(fs::read(path.join("local-data")).unwrap(), b"replacement");
     git(&path, &["rev-parse", "--verify", "HEAD"]);
 }
+
+#[test]
+fn an_inaccessible_workspace_parent_does_not_hide_other_workspaces() {
+    let f = Fixture::new();
+    fs::create_dir(f.root.join("tasks")).unwrap();
+    for path in ["../tasks/old", "../live"] {
+        success(
+            &cowtree(&f)
+                .args(["add", "--detach", path, "HEAD"])
+                .output()
+                .unwrap(),
+        );
+    }
+    fs::rename(f.root.join("tasks"), f.root.join("parked")).unwrap();
+    fs::write(f.root.join("tasks"), "moved").unwrap();
+    let report = json(cowtree(&f).args(["--json", "status"]).output().unwrap());
+    let records = report.as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    let state = |p: &str| {
+        let path = f.root.join(p);
+        records
+            .iter()
+            .find(|w| w["path"].as_str() == path.to_str())
+            .unwrap()
+    };
+    assert_eq!(state("live")["lifecycle"], "ready");
+    assert_eq!(state("tasks/old")["lifecycle"], "registration_unavailable");
+    assert!(!cowtree(&f).arg("repair").output().unwrap().status.success());
+    assert_eq!(fs::read(f.root.join("tasks")).unwrap(), b"moved");
+}

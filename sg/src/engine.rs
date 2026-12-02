@@ -817,16 +817,20 @@ pub fn status(c: &GitContext, p: Option<&Path>) -> Result<Vec<WorkspaceHandle>> 
             && w.lifecycle != "removing"
         {
             if let Err(error) = verify_registration(c, w) {
-                let missing = missing_entry(&w.git_admin_dir)? || missing_entry(&w.path)?;
-                w.lifecycle = if missing {
-                    "registration_missing"
-                } else {
-                    "registration_changed"
-                }
-                .into();
+                let missing = missing_entry(&w.git_admin_dir)
+                    .and_then(|admin_missing| Ok(admin_missing || missing_entry(&w.path)?));
+                let (phase, reason) = match missing {
+                    Ok(true) => ("registration_missing", format!("{error:#}")),
+                    Ok(false) => ("registration_changed", format!("{error:#}")),
+                    Err(inspect) => (
+                        "registration_unavailable",
+                        format!("{error:#}. {inspect:#}"),
+                    ),
+                };
+                w.lifecycle = phase.into();
                 w.git_readiness = "unavailable".into();
                 w.environment_readiness = "unavailable".into();
-                w.degraded_reason = Some(format!("{error:#}"));
+                w.degraded_reason = Some(reason);
                 continue;
             }
         }
