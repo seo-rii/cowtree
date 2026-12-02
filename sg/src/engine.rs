@@ -817,8 +817,7 @@ pub fn status(c: &GitContext, p: Option<&Path>) -> Result<Vec<WorkspaceHandle>> 
             && w.lifecycle != "removing"
         {
             if let Err(error) = verify_registration(c, w) {
-                let missing =
-                    missing_entry(&w.git_admin_dir)? || missing_entry(&w.path.join(".git"))?;
+                let missing = missing_entry(&w.git_admin_dir)? || missing_entry(&w.path)?;
                 w.lifecycle = if missing {
                     "registration_missing"
                 } else {

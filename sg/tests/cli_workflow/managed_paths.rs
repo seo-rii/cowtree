@@ -139,6 +139,11 @@ fn repair_keeps_partial_or_replaced_registrations_and_their_files() {
     };
     assert_eq!(observe()["lifecycle"], "registration_missing");
     assert!(!cowtree(&f).arg("repair").output().unwrap().status.success());
+    fs::write(&path, "parked elsewhere").unwrap();
+    assert_eq!(observe()["lifecycle"], "registration_changed");
+    assert!(!cowtree(&f).arg("repair").output().unwrap().status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "parked elsewhere");
+    fs::remove_file(&path).unwrap();
     fs::rename(&parked, &path).unwrap();
     assert_eq!(observe()["git_readiness"], "ready");
 
