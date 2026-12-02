@@ -135,6 +135,16 @@ fn quote_config_parameter(out: &mut Vec<u8>, value: &[u8]) {
     out.push(b'\'');
 }
 
+/// A private index belongs to the manager. Git must only notify the user's
+/// post-index-change hooks when it writes the actual worktree index.
+/// core.hooksPath controls hook files; modern Git also has configured events.
+pub(crate) const PRIVATE_INDEX_CONFIG: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "hook.post-index-change.enabled=false",
+];
+
 thread_local! {
     static ACTIVE: RefCell<Option<GitRunner>> = const { RefCell::new(None) };
 }

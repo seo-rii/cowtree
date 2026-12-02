@@ -53,7 +53,10 @@ for the workspace ID, readiness and backend.
 Checkout hooks are discovered from the invoking checkout and run in the new
 worktree. Hook children can invoke Git in another repository with `git -C`.
 The linked worktree records `ORIG_HEAD` before hooks run. Cowtree uses the
-native checkout for active object replacements. Automatic backend selection
+native checkout for active object replacements, index-change hooks, and
+relative hook directories whose contents depend on the target checkout.
+The real destination index triggers the Git hook. Source builders isolate
+their temporary indexes from hook execution. Automatic backend selection
 also checks that overlay can represent the requested path and tracked names.
 
 Repeated `-C`, `-c` and `--config-env` global options are supported. Repository

@@ -349,3 +349,60 @@ fn lifecycle_operands_use_gits_raw_suffix_before_filesystem_resolution() {
         b"native\n"
     );
 }
+
+#[test]
+fn configured_index_change_hooks_observe_only_the_real_destination_index() {
+    let f = Fixture::new();
+    f.configure();
+    let hook = f.root.join("observe-index");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf '%s\\n' \"$1|$2|${GIT_INDEX_FILE-}\" >> .generated-index\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    f.git(["config", "hook.project-index.event", "post-index-change"]);
+    f.git([
+        OsStr::new("config"),
+        OsStr::new("hook.project-index.command"),
+        hook.as_os_str(),
+    ]);
+    f.git(["worktree", "add", "--detach", "../native", "HEAD"]);
+    ok(f.shim()
+        .args(["worktree", "add", "--detach", "../managed", "HEAD"]));
+    let native = fs::read(f.root.join("native/.generated-index")).ok();
+    let managed = fs::read(f.root.join("managed/.generated-index")).ok();
+    assert_eq!(managed, native);
+    if let Some(bytes) = native {
+        assert_eq!(bytes, b"1|0|\n");
+    }
+}
+
+#[test]
+fn a_relative_hook_directory_can_supply_an_index_hook_only_in_the_target_commit() {
+    let f = Fixture::new();
+    f.configure();
+    let hooks = f.repo.join(".project-hooks");
+    fs::create_dir(&hooks).unwrap();
+    let file = hooks.join("post-index-change");
+    fs::write(
+        &file,
+        "#!/bin/sh\nprintf '%s\\n' \"$1 $2\" >> .generated-index\n",
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    f.git(["add", ".project-hooks"]);
+    f.git(["commit", "-qm", "hook"]);
+    f.git(["branch", "with-hook"]);
+    f.git(["reset", "--hard", "HEAD^"]);
+    f.git(["config", "core.hooksPath", ".project-hooks"]);
+    f.git(["worktree", "add", "--detach", "../native", "with-hook"]);
+    ok(f.shim()
+        .args(["worktree", "add", "--detach", "../managed", "with-hook"]));
+    for target in ["native", "managed"] {
+        assert_eq!(
+            fs::read(f.root.join(target).join(".generated-index")).unwrap(),
+            b"1 0\n"
+        );
+    }
+}

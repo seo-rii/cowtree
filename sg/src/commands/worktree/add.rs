@@ -702,17 +702,18 @@ pub(super) fn allocate_git_worktree(
 
 fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
     if sparse.is_empty() {
-        run_git_at(
+        // reset owns validation and may invoke post-index-change. Files written
+        // by that hook are part of the completed native checkout.
+        return run_git_at(
             target,
             ["reset", "--hard", "--no-recurse-submodules", "--quiet"],
         )
-        .context("check out linked worktree")?;
-    } else {
-        run_git_at(target, ["read-tree", "HEAD"]).context("initialize linked-worktree index")?;
-        configure_sparse(target, sparse)?;
-        reapply_sparse(target)?;
-        run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
+        .context("check out linked worktree");
     }
+    run_git_at(target, ["read-tree", "HEAD"]).context("initialize linked-worktree index")?;
+    configure_sparse(target, sparse)?;
+    reapply_sparse(target)?;
+    run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
     ensure_clean(target)
 }
 
