@@ -40,9 +40,6 @@ def check(binary, root):
         git("commit", "-qm", "first")
         run(binary, "setup", "--git", shutil.which("git"), "--shim-dir", root / "bin")
         run(binary, "enable")
-        first = add("first")
-        assert first["backend"] == "overlay"
-        assert git("rev-parse", "--verify", "ORIG_HEAD", cwd=root / "first") == git("rev-parse", "HEAD")
         # A normal index hook may generate files in the checked-out project.
         # Neither the original checkout nor a sealed baseline may receive them.
         hook = repo / ".git/hooks/post-index-change"
@@ -61,6 +58,9 @@ def check(binary, root):
         recovered = add("hook-removed")
         assert recovered["backend"] == "overlay" and not (root / "hook-removed" / marker).exists()
 
+        first = add("first")
+        assert first["backend"] == "overlay"
+        assert git("rev-parse", "--verify", "ORIG_HEAD", cwd=root / "first") == git("rev-parse", "HEAD")
         restricted = add("restricted", mask=0o077)
         git("worktree", "add", "-q", "--detach", root / "native-mask", mask=0o077)
         assert first["source_snapshot"] != restricted["source_snapshot"]
