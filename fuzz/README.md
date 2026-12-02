@@ -45,7 +45,8 @@ cargo +nightly fuzz tmin "$target" "$input"
 
 Run `python3 tests/cowtree_lifecycle_fuzz.py /path/to/cowtree` to exercise
 the Git-checkout backend in disposable repositories. Four deterministic
-seeds mix allocation, path reuse, ignored and tracked edits, native unlock,
-managed locks, repair, launcher calls and ephemeral GC. After each step the
-model checks actual files and Git's worktree registrations. Use
+seeds mix allocation, path reuse, ignored and tracked edits, native removal,
+locks, worktree-private commits, repair, launcher calls and ephemeral GC.
+After each step the model checks files, private refs, Git registrations and
+whether a retained directory can see a later allocation. Use
 `--seed NUMBER --steps COUNT` to replay or extend a sequence.

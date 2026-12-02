@@ -2,6 +2,7 @@
 """Model-check randomized workspace operations against real Git registrations."""
 import argparse
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import random
@@ -16,9 +17,10 @@ class Workspace:
     locked: bool = False
     edited: bool = False
     ignored: bool = False
+    private_ref: bool = False
 
     def removable(self):
-        return not (self.locked or self.edited or self.ignored)
+        return not (self.locked or self.edited or self.ignored or self.private_ref)
 
 
 def campaign(binary, git, root, seed, steps):
@@ -47,10 +49,12 @@ def campaign(binary, git, root, seed, steps):
     run(binary, "enable")
     slots = [root / f"wt-{i}" for i in range(4)]
     active = {}
-    for _ in range(steps):
+    archives = {}
+    for step in range(steps):
         path = rng.choice(slots)
         op = rng.choice(["add", "add", "remove", "gc", "edit", "ignore", "restore",
-                         "lock", "native-unlock", "repair", "run"])
+                         "lock", "native-unlock", "repair", "run", "native-remove",
+                         "save-ref", "clear-ref"])
         state = active.get(path)
         trace.append((op, path.name))
         if op == "add":
@@ -66,13 +70,30 @@ def campaign(binary, git, root, seed, steps):
             active = {p: w for p, w in active.items() if not (w.ephemeral and w.removable())}
         elif op == "remove":
             removable = state is not None and state.removable()
-            run(binary, "remove", path, success=removable)
+            report = run(binary, "--json", "remove", path, success=removable)
             if removable:
+                archives[path] = Path(json.loads(report)["retained_files"])
                 del active[path]
         elif op == "run":
             run(binary, "run", path, "--", "true", success=state is not None)
         elif state:
-            if op == "edit":
+            if op == "native-remove" and state.removable():
+                run(git, "worktree", "unlock", path)
+                run(git, "worktree", "remove", path)
+                observed = json.loads(run(binary, "--json", "status", path))[0]
+                assert observed["lifecycle"] == "registration_missing", (seed, trace, observed)
+                run(binary, "repair")
+                del active[path]
+            elif op == "save-ref":
+                tip = run(git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                          "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", f"{seed}-{step}",
+                          cwd=path).strip()
+                run(git, "update-ref", "refs/worktree/saved", tip, cwd=path)
+                state.private_ref = True
+            elif op == "clear-ref" and state.private_ref:
+                run(git, "update-ref", "-d", "refs/worktree/saved", cwd=path)
+                state.private_ref = False
+            elif op == "edit":
                 (path / "tracked").write_bytes(b"edited")
                 state.edited = True
             elif op == "ignore":
@@ -92,10 +113,14 @@ def campaign(binary, git, root, seed, steps):
         listing = run(git, "worktree", "list", "--porcelain", "-z").split(b"\0")
         for p in slots:
             member = p in active
+            if p in archives and member:
+                run(git, "rev-parse", "--verify", "HEAD", cwd=archives[p], success=False)
             assert p.exists() == member, (seed, trace, p)
             assert (b"worktree " + os.fsencode(p) in listing) == member, (seed, trace, listing)
             if member:
                 w = active[p]
+                if w.private_ref:
+                    run(git, "rev-parse", "--verify", "refs/worktree/saved^{commit}", cwd=p)
                 assert (p / "tracked").read_bytes() == (b"edited" if w.edited else b"base"), (seed, trace)
                 assert (p / "private.log").exists() == w.ignored, (seed, trace)
                 if w.ignored:
