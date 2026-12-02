@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -80,7 +80,16 @@ pub(super) fn exe(name: &str) -> Result<PathBuf> {
             p.is_absolute() && Some(p.as_os_str()) != env::var_os("COWTREE_BUN_BIN").as_deref()
         })
         .map(|p| p.join(name))
-        .filter(|p| p.is_file())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let Ok(name) = CString::new(p.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: the path is NUL-terminated and valid through this call.
+            unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+        })
         .find_map(|p| p.canonicalize().ok())
         .with_context(|| format!("cannot locate {name} on an absolute PATH entry"))
 }
@@ -104,7 +113,7 @@ fn hash(bytes: &[u8]) -> String {
 // parse its existing bytes without making a path or module specifier from them.
 fn runtime(bun: &Path, text_lock: Option<&[u8]>) -> Result<Value> {
     const PROBE: &str = r#"console.log(JSON.stringify({versions:process.versions,
-        arch:process.arch, os:process.platform,
+        arch:process.arch, os:process.platform, umask:process.umask(),
         libc:process.report.getReport().header.glibcVersionRuntime ?? "musl/unknown"}))"#;
     let out = Command::new(bun)
         .env_clear()
@@ -286,7 +295,7 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
         if !args.is_empty() {
             let mut cmd = crate::git_runner::command(&project)?;
             let out = cmd
-                .args(["ls-files", "-co", "--exclude-standard", "-z", "--"])
+                .args(["ls-files", "-co", "--exclude=node_modules/", "-z", "--"])
                 .args(&args)
                 .output()?;
             ensure!(

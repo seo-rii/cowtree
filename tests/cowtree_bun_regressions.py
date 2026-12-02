@@ -161,6 +161,53 @@ def exercise(binary, root, url):
     print("PASS: real Bun ci isolated both worktrees, patch edits changed installed bytes, orphan postinstall held its workspace lock")
 
 
+def frozen_workspace_inputs(binary, root):
+    repo = root / "mask-repo"
+    pkg = repo / "packages/fixture"
+    pkg.mkdir(parents=True)
+    home = root / "mask-home"
+    home.mkdir()
+    shadow = root / "shadow"
+    shadow.mkdir()
+    (shadow / "bun").write_text("regular data")
+    env = {"PATH": str(shadow) + os.pathsep + os.environ["PATH"], "HOME": str(home),
+           "GIT_CONFIG_NOSYSTEM": "1", "SIMGIT_POPULATE": "checkout"}
+
+    def run(*args, cwd=repo, mask=0o022, ok=True):
+        result = subprocess.run(args, cwd=cwd, env=env, umask=mask, capture_output=True)
+        if result.returncode == 0 and not ok or result.returncode != 0 and ok:
+            raise AssertionError((args, result.returncode, result.stderr))
+        return result
+
+    (pkg / "package.json").write_text('{"name":"fixture-pkg","version":"1.0.0"}')
+    (repo / "package.json").write_text(json.dumps({"name": "root", "workspaces": ["packages/*"],
+        "dependencies": {"fixture-pkg": "workspace:*"}}))
+    (repo / ".gitignore").write_text("node_modules/\npackages/scratch/\n")
+    run("git", "init", "-q")
+    run("bun", "install", "--lockfile-only")
+    run("git", "add", ".")
+    run("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+    run(binary, "enable", "--preset", "bun-sveltekit")
+    keys = []
+    for name, mask in [("open", 0o022), ("private", 0o077), ("private-warm", 0o077)]:
+        target = root / name
+        row = json.loads(run(binary, "--json", "add", "--detach", target, mask=mask).stdout)
+        assert (target / "node_modules").stat().st_mode & 0o777 == 0o777 & ~mask
+        assert row["dependency_snapshot"], row
+        keys.append(row["dependency_snapshot"])
+    assert keys[0] != keys[1] == keys[2], keys
+    target = root / "open"
+    extra = target / "packages/scratch"
+    extra.mkdir()
+    (extra / "package.json").write_text('{"name":"new-workspace","version":"1.0.0"}')
+    run("bun", "install", "--frozen-lockfile", "--backend", "copyfile", cwd=target, ok=False)
+    assert json.loads(run(binary, "--json", "status", target).stdout)[0]["environment_readiness"] == "stale"
+    assert b"missing from the frozen lockfile" in run(binary, "prepare", target, ok=False).stderr
+    print("PASS: Bun PATH lookup, umask-specific snapshots, and ignored declared workspaces")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="cowtree-bun-regressions-") as directory, registry() as url:
-        exercise(str(Path(sys.argv[1]).resolve()), Path(directory), url)
+        binary = str(Path(sys.argv[1]).resolve())
+        exercise(binary, Path(directory), url)
+        frozen_workspace_inputs(binary, Path(directory))
