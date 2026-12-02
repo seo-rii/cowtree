@@ -28,13 +28,14 @@ copy source when cowtree can verify the original checkout. Supply the explicit
 
 The adapter installs with `bun install --frozen-lockfile --backend copyfile`.
 It runs the installed `@sveltejs/kit` executable with `sync` in each package
-that depends on Kit, and verifies its generated tsconfig. Bundle outputs,
+that depends on Kit, and verifies its generated tsconfig and ambient declarations. Bundle outputs,
 route types and local configuration stay in the destination. The adapter
 records the generated tsconfig at the configured Kit output path. Referencing
 it from a package tsconfig or jsconfig resolves ambiguity if several old
 generated directories coexist. Custom output directories remain user data on
-removal. Source changes in the checked-out revision, default `src/routes` and
-`src/params` enter the readiness key. Missing installed direct packages or
+removal. Source changes in the checked-out revision, each Kit package’s `src/routes` and
+`src/params`, and route entries named `+*` in custom routes directories enter
+the readiness key. Missing installed direct packages or
 recorded outputs trigger preparation again. `doctor --deep` also reports
 content changes to outputs recorded as manager-owned.
 

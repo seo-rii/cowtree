@@ -407,7 +407,7 @@ fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
     let worktree = f.root.join("kit");
     let sync_calls = f.root.join("sync-calls");
     assert_eq!(fs::read(&sync_calls)?, b"sync\n");
-    let routes = worktree.join("src/routes/search");
+    let routes = worktree.join("app/pages/search");
     fs::create_dir_all(&routes)?;
     fs::write(routes.join("+page.svelte"), "<h1>Search</h1>")?;
     assert_eq!(
@@ -424,6 +424,25 @@ fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
         fs::read_to_string(&tsconfig)?.trim_end(),
         worktree.canonicalize()?.to_str().unwrap()
     );
+    let ambient = worktree.join(".svelte-kit/ambient.d.ts");
+    fs::remove_file(&ambient)?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    assert!(!f.cowtree(&["doctor", "--deep"])?.status.success());
+    assert!(f
+        .cowtree(&[
+            "run",
+            "../kit",
+            "--",
+            "test",
+            "-f",
+            ".svelte-kit/ambient.d.ts"
+        ])?
+        .status
+        .success());
+    assert!(ambient.is_file());
     fs::remove_file(&tsconfig)?;
     assert_eq!(
         f.ok(&["status", "../kit"])?[0]["environment_readiness"],

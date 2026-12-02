@@ -577,38 +577,45 @@ pub(super) fn load_with_local_configs(
     if !kits.is_empty() {
         // SvelteKit's generated types depend on the checked-out route layout.
         // Keep checkout identity out of the reusable dependency snapshot key.
-        for args in [
-            vec!["rev-parse", "--verify", "HEAD"],
-            vec![
+        let head = crate::git_runner::command(&project)?
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()?;
+        ensure!(head.status.success(), "cannot resolve SvelteKit checkout");
+        tree::field(&mut ready, &head.stdout);
+        // Route entry files use Kit's +name convention in *any* configured
+        // routes directory. This also covers custom page extensions without
+        // evaluating the project's JS configuration during a status query.
+        let mut paths = vec![":(glob)**/+*".to_owned()];
+        for kit in &kits {
+            for dir in ["src/routes", "src/params"] {
+                paths.push(format!(":(glob){}/**", kit.join(dir).display()));
+            }
+        }
+        let diff = crate::git_runner::command(&project)?
+            .args([
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--binary",
                 "HEAD",
                 "--",
-                ":(glob)**/src/routes/**",
-                ":(glob)**/src/params/**",
-            ],
-        ] {
-            let out = crate::git_runner::command(&project)?.args(args).output()?;
-            ensure!(
-                out.status.success(),
-                "cannot inspect SvelteKit checkout inputs"
-            );
-            tree::field(&mut ready, &out.stdout);
-        }
-        for rel in files(
-            &project,
-            &[
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ":(glob)**/src/routes/**",
-                ":(glob)**/src/params/**",
-            ],
-        )? {
+            ])
+            .args(&paths)
+            .output()?;
+        ensure!(
+            diff.status.success(),
+            "cannot inspect SvelteKit checkout inputs"
+        );
+        tree::field(&mut ready, &diff.stdout);
+        let mut args = vec![
+            "ls-files",
+            "--others",
+            "--exclude=node_modules/",
+            "-z",
+            "--",
+        ];
+        args.extend(paths.iter().map(String::as_str));
+        for rel in files(&project, &args)? {
             tree::field(&mut ready, rel.as_os_str().as_bytes());
             tree::field(&mut ready, &safe_read(&project, &rel)?);
         }

@@ -54,12 +54,15 @@ def exercise(binary, root, custom_out_dir=False):
         "src/app.html": "<html lang='en'><head>%sveltekit.head%</head><body><div>%sveltekit.body%</div></body></html>",
         "src/routes/+page.svelte": "<script>import {onMount} from 'svelte'; onMount(() => document.body.dataset.mounted='yes');</script><h1>first version</h1>",
     }
+    routes = "src/routes"
     if custom_out_dir:
-        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit"}};'
+        routes = "app/pages"
+        files[routes + "/+page.svelte"] = files.pop("src/routes/+page.svelte")
+        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages"}}};'
         files["tsconfig.json"] = files["tsconfig.json"].replace(".svelte-kit", "custom-kit")
         files[".gitignore"] += "custom-kit\n"
         files["src/params/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
-        files["src/routes/[n=count]/+page.svelte"] = "<p>Number</p>"
+        files[routes + "/[n=count]/+page.svelte"] = "<p>Number</p>"
     for rel, value in files.items():
         path = project / rel
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -93,8 +96,8 @@ def exercise(binary, root, custom_out_dir=False):
             "first_check_s": round(time.monotonic() - start, 3),
         })
 
-        check_dev(target, env, observations[-1], start, files["src/routes/+page.svelte"])
-    assert (root / "cold/src/routes/+page.svelte").read_text() == files["src/routes/+page.svelte"]
+        check_dev(target, env, observations[-1], start, files[routes + "/+page.svelte"], routes)
+    assert (root / "cold" / routes / "+page.svelte").read_text() == files[routes + "/+page.svelte"]
     if custom_out_dir:
         target = root / "warm"
         generated = target / "custom-kit/tsconfig.json"
@@ -103,6 +106,17 @@ def exercise(binary, root, custom_out_dir=False):
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         run(binary, "prepare", target)
         assert generated.is_file()
+        ambient = target / "custom-kit/ambient.d.ts"
+        ambient.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        run(binary, "prepare", target)
+        assert ambient.is_file()
+        shop = target / routes / "shop" / "+page.svelte"
+        shop.parent.mkdir()
+        shop.write_text("<h1>Shop</h1>")
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        run(binary, "prepare", target)
+        assert (target / "custom-kit/types" / routes / "shop/$types.d.ts").is_file()
         matcher = target / "src/params/count.ts"
         matcher.unlink()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
@@ -114,7 +128,7 @@ def exercise(binary, root, custom_out_dir=False):
     return observations
 
 
-def check_dev(target, env, row, creation_started, original_page):
+def check_dev(target, env, row, creation_started, original_page, routes):
     warm = target
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -167,7 +181,7 @@ def check_dev(target, env, row, creation_started, original_page):
 
             page.evaluate("window.hmrStayedOnPage = true")
             start = time.monotonic()
-            (warm / "src/routes/+page.svelte").write_text(original_page.replace("first version","updated version"))
+            (warm / routes / "+page.svelte").write_text(original_page.replace("first version","updated version"))
             page.wait_for_selector("h1:text('updated version')", timeout=15000)
             assert page.evaluate("window.hmrStayedOnPage"), "full navigation during HMR"
             row["hmr_s"] = round(time.monotonic() - start, 3)

@@ -549,7 +549,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
             .arg(receipt.parent().unwrap().join("cowtree-bun-cache"));
         install(command, "workspace-local frozen install", &lease, None)?;
     }
-    let mut kit_configs = Vec::new();
+    let mut kit_files = Vec::new();
     for kit in &input.kits {
         let cwd = project.join(kit);
         let local = cwd.join("node_modules/.bin/svelte-kit");
@@ -584,7 +584,21 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         let mut command = Command::new(exe);
         command.current_dir(&cwd).arg("sync");
         run(command, "svelte-kit sync", &[&lease])?;
-        kit_configs.push(kit.join(kit_tsconfig(&cwd)?));
+        let tsconfig = kit.join(kit_tsconfig(&cwd)?);
+        let out = tsconfig.parent().context("missing Kit output directory")?;
+        kit_files.push(out.join("ambient.d.ts"));
+        if project.join(out).join("non-ambient.d.ts").try_exists()? {
+            kit_files.push(out.join("non-ambient.d.ts"));
+        }
+        kit_files.push(tsconfig);
+    }
+    for rel in &kit_files {
+        tree::real_parents(project, rel)?;
+        ensure!(
+            project.join(rel).symlink_metadata()?.is_file(),
+            "invalid Kit output {}",
+            rel.display()
+        );
     }
     let after = authorized(common_dir, project)?;
     if input.readiness_key != after.readiness_key {
@@ -659,8 +673,8 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     }
     write_json(
         &receipt,
-        &json!({"schema":1, "layout":2, "key":input.readiness_key, "roots":roots, "required":required,
-            "required_files":kit_configs, "packages":installed, "package_digests":package_digests}),
+        &json!({"schema":1, "layout":3, "key":input.readiness_key, "roots":roots, "required":required,
+            "required_files":kit_files, "packages":installed, "package_digests":package_digests}),
     )?;
     Ok(EnvironmentReport {
         input_key: input.readiness_key,
@@ -677,7 +691,7 @@ pub(crate) fn tree_digest(path: &Path) -> Result<String> {
 /// an entire node_modules tree.
 pub fn outputs_present(common: &Path, project: &Path) -> Result<bool> {
     let saved = read_receipt(&receipt(common, project)?)?;
-    if saved["layout"] != 2 {
+    if saved["layout"] != 3 {
         return Ok(false);
     }
     let root = project.canonicalize()?;
