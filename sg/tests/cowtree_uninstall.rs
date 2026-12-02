@@ -104,3 +104,36 @@ fn foreign_shim_prevents_disabling_the_user_timer() {
     assert!(i.unit("service").is_file() && i.unit("timer").is_file());
     assert!(!i.0.join("calls").exists());
 }
+
+#[test]
+fn retry_finishes_a_failed_daemon_reload_before_removing_the_shim() {
+    let i = Install::new();
+    assert!(!i.uninstall("daemon-reload").status.success());
+    assert!(!i.unit("timer").exists() && !i.unit("service").exists());
+    assert!(i.0.join("bin/git").is_symlink());
+    assert!(i.uninstall("").status.success());
+    let calls = fs::read_to_string(i.0.join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "--user disable --now cowtree-repair.timer",
+            "--user daemon-reload",
+            "--user daemon-reload"
+        ]
+    );
+    assert!(!i.0.join("bin/git").is_symlink());
+    assert_eq!(fs::read_dir(i.unit("")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_replacement_during_systemctl_is_preserved() {
+    let i = Install::new();
+    fs::write(i.0.join("bin/systemctl"), "#!/bin/sh\nprintf 'personal unit' > \"$XDG_CONFIG_HOME/systemd/user/cowtree-repair.service\"\n").unwrap();
+    assert!(!i.uninstall("").status.success());
+    assert!(i.unit("timer").exists());
+    assert_eq!(
+        fs::read_to_string(i.unit("service")).unwrap(),
+        "personal unit"
+    );
+    assert!(i.0.join("bin/git").is_symlink());
+}
