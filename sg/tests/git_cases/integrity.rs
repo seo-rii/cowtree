@@ -492,3 +492,40 @@ fn a_disabled_hook_directory_allows_native_and_managed_registration() {
         assert_eq!(fs::read(path.join("tracked")).unwrap(), b"first\n");
     }
 }
+
+#[test]
+fn checkout_hook_can_source_the_selected_gits_shell_helpers() {
+    let f = Fixture::new();
+    f.configure();
+    let repo_hooks = f.repo.join(".git/hooks");
+    fs::create_dir_all(&repo_hooks).unwrap();
+    let hook = repo_hooks.join("post-checkout");
+    fs::write(&hook, b"#!/bin/sh\n. cowtree-test-helper\nprintf '%s\\n' \"$helper_value\" \"$GIT_EXEC_PATH\" \"$PATH\" > helpers\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let helper_dir = f.root.join("git helpers");
+    fs::create_dir(&helper_dir).unwrap();
+    fs::write(
+        helper_dir.join("cowtree-test-helper"),
+        b"helper_value=loaded\n",
+    )
+    .unwrap();
+    for (index, exec_path) in [helper_dir.as_os_str(), OsStr::new("../git helpers")]
+        .iter()
+        .enumerate()
+    {
+        let outputs: Vec<_> = [&f.original, &f.root.join("bin/git")]
+            .iter()
+            .enumerate()
+            .map(|(n, git)| {
+                let path = f.root.join(format!("with-helpers-{index}-{n}"));
+                ok(f.cmd(git)
+                    .env("GIT_EXEC_PATH", exec_path)
+                    .args(["worktree", "add", "--detach"])
+                    .arg(&path));
+                fs::read(path.join("helpers")).unwrap()
+            })
+            .collect();
+        assert_eq!(outputs[0], outputs[1]);
+        assert!(outputs[0].starts_with(b"loaded\n"));
+    }
+}
