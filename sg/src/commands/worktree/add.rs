@@ -1083,14 +1083,12 @@ mod tests {
     use crate::commands::worktree::locks::{allocation_lock_reason, BranchClaim};
     use crate::commands::worktree::remove::remove_worktree_force;
     use crate::commands::worktree::repo::{
-        discover_repo, git_common_command, git_output_common, git_path_output, resolve_commit,
-        run_command,
+        discover_repo, git_common_command, git_output_common, resolve_commit, run_command,
     };
     use crate::commands::worktree::test_support::{add_cow_worktree, add_git_worktree, Fixture};
     use crate::commands::worktree::{cow, overlay, WorktreeAdd};
     use anyhow::{Context, Result};
     use std::fs;
-    use std::path::PathBuf;
     use std::process::Command;
 
     /// Run explicitly inside a mount-capable Linux namespace in addition to
