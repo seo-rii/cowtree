@@ -326,6 +326,9 @@ fn sparse_worktrees_check_out_only_the_requested_directories() {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "initial"]);
 
+    git(&repo, &["config", "--local", "index.sparse", "false"]);
+    git(&repo, &["worktree", "add", "--detach", "../full"]);
+
     // Cone behavior is backend-independent, and the plain-checkout path is
     // available everywhere, so it is the deterministic case. The CoW path is
     // additionally covered wherever the filesystem provides it; the
@@ -349,6 +352,20 @@ fn sparse_worktrees_check_out_only_the_requested_directories() {
     success(&output);
     let printed = String::from_utf8(output.stdout).unwrap();
     let worktree = std::path::PathBuf::from(printed.lines().last().unwrap().trim());
+
+    for (directory, scope, value) in [
+        (&repo, "--local", "false"),
+        (&root.join("full"), "--get", "false"),
+        (&worktree, "--worktree", "true"),
+    ] {
+        let result = isolated("git")
+            .current_dir(directory)
+            .args(["config", scope, "index.sparse"])
+            .output()
+            .unwrap();
+        success(&result);
+        assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), value);
+    }
 
     assert!(worktree.join("alpha/sub/f0.txt").is_file());
     assert!(
