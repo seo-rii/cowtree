@@ -249,6 +249,48 @@ fn is_published(final_dir: &Path) -> bool {
         })
 }
 
+pub(super) fn checkout_config(worktree: &Path) -> Result<Vec<u8>> {
+    let config = git_output_at(worktree, ["config", "-z", "--list"])?;
+    if !config.status.success() {
+        return Err(git_failure("read checkout configuration", &config));
+    }
+    Ok(config.stdout)
+}
+
+pub(super) fn index_hook_possible(worktree: &Path, config: &[u8]) -> Result<bool> {
+    let mut hook_dir = None;
+    for row in config.split(|&b| b == 0) {
+        let mut fields = row.splitn(2, |&b| b == b'\n');
+        let key = fields.next().unwrap_or_default();
+        let value = fields.next().unwrap_or_default();
+        if key.starts_with(b"hook.") && key.ends_with(b".event") && value == b"post-index-change" {
+            return Ok(true);
+        }
+        if key == b"core.hookspath" {
+            hook_dir = Some(Path::new(OsStr::from_bytes(value)));
+        }
+    }
+    // The target commit can supply a relative hook after files appear.
+    if hook_dir.is_some_and(Path::is_relative) {
+        return Ok(true);
+    }
+    let file = git_output_at(
+        worktree,
+        ["rev-parse", "--git-path", "hooks/post-index-change"],
+    )?;
+    if !file.status.success() {
+        return Err(git_failure("locate post-index-change hook", &file));
+    }
+    let path = file
+        .stdout
+        .strip_suffix(b"\n")
+        .context("invalid Git hook path")?;
+    Ok(worktree
+        .join(OsStr::from_bytes(path))
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0))
+}
+
 /// Return `commit`'s published baseline, building it first if needed.
 ///
 /// Building runs without the lock, in a unique temporary directory that
@@ -274,20 +316,14 @@ pub(super) fn recipe_cacheable(repo: &RepoContext) -> Result<bool> {
     if !replacements.stdout.is_empty() {
         return Ok(false);
     }
-    let config = git_output_at(&repo.top_level, ["config", "-z", "--list"])?;
-    if !config.status.success() {
-        return Err(git_failure("read checkout configuration", &config));
+    let config = checkout_config(&repo.top_level)?;
+    if index_hook_possible(&repo.top_level, &config)? {
+        return Ok(false);
     }
-    let mut hook_dir = repo.common_git_dir.join("hooks");
-    for row in config.stdout.split(|&b| b == 0) {
-        let mut fields = row.splitn(2, |&b| b == b'\n');
-        let key = fields.next().unwrap_or_default();
-        let value = fields.next().unwrap_or_default();
+    for row in config.split(|&b| b == 0) {
+        let key = row.split(|&b| b == b'\n').next().unwrap_or_default();
         if key.starts_with(b"filter.")
             || key.starts_with(b"includeif.")
-            || (key.starts_with(b"hook.")
-                && key.ends_with(b".event")
-                && value == b"post-index-change")
             || matches!(
                 key,
                 b"core.sparsecheckout"
@@ -299,20 +335,6 @@ pub(super) fn recipe_cacheable(repo: &RepoContext) -> Result<bool> {
         {
             return Ok(false);
         }
-        if key == b"core.hookspath" {
-            hook_dir = PathBuf::from(OsStr::from_bytes(value));
-        }
-    }
-    // A relative hooks directory may supply a hook only in the target commit
-    // once Git has checked it out. In both cases let Git write the real index
-    // and run the hook once, preserving any files the hook creates.
-    if !hook_dir.is_absolute()
-        || hook_dir
-            .join("post-index-change")
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
-    {
-        return Ok(false);
     }
     let configured = git_output_at(
         &repo.top_level,

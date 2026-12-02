@@ -701,20 +701,20 @@ pub(super) fn allocate_git_worktree(
 }
 
 fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
+    let hook_may_edit = cow::index_hook_possible(target, &cow::checkout_config(target)?)?;
     if sparse.is_empty() {
-        // reset owns validation and may invoke post-index-change. Files written
-        // by that hook are part of the completed native checkout.
-        return run_git_at(
+        run_git_at(
             target,
             ["reset", "--hard", "--no-recurse-submodules", "--quiet"],
         )
-        .context("check out linked worktree");
+        .context("check out linked worktree")?;
+    } else {
+        run_git_at(target, ["read-tree", "HEAD"]).context("initialize linked-worktree index")?;
+        configure_sparse(target, sparse)?;
+        reapply_sparse(target)?;
+        run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
     }
-    run_git_at(target, ["read-tree", "HEAD"]).context("initialize linked-worktree index")?;
-    configure_sparse(target, sparse)?;
-    reapply_sparse(target)?;
-    run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
-    ensure_clean(target)
+    verify_checkout_status(target, !hook_may_edit)
 }
 
 fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
@@ -1008,11 +1008,19 @@ fn warn_if_inside_repository(repo: &RepoContext, target: &Path) {
 }
 
 fn ensure_clean(worktree: &Path) -> Result<()> {
-    let output = git_output_at(worktree, ["status", "--porcelain"])?;
+    verify_checkout_status(worktree, true)
+}
+
+fn verify_checkout_status(worktree: &Path, require_clean: bool) -> Result<()> {
+    // Verification must not refresh the index and trigger another user hook.
+    let output = git_command_at(worktree)?
+        .args(["status", "--porcelain"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()?;
     if !output.status.success() {
         return Err(git_failure("git status --porcelain", &output));
     }
-    if !output.stdout.is_empty() {
+    if require_clean && !output.stdout.is_empty() {
         bail!(
             "populated worktree does not match its index:\n{}",
             String::from_utf8_lossy(&output.stdout)
