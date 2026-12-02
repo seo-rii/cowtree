@@ -66,6 +66,8 @@ pub struct WorkspaceHandle {
     #[serde(default, with = "journal::path", skip_serializing_if = "empty_path")]
     pub hook_invocation_cwd: PathBuf,
     pub backend: String,
+    #[serde(default)]
+    pub backend_required: bool,
     pub lifecycle: String,
     pub git_readiness: String,
     pub environment_readiness: String,
@@ -430,7 +432,7 @@ pub fn plan_create(c: &GitContext, request: CreateRequest) -> Result<CreatePlan>
                 &c.cwd,
                 &destination,
                 backend_request.as_deref().unwrap_or("auto"),
-                git_compat::add_operands(&request.args).and_then(|(_, start)| start),
+                git_compat::checkout_start(c, &request.args)?.as_deref(),
             )?
         } else {
             ensure!(
@@ -482,6 +484,8 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
         git_admin_dir: PathBuf::new(),
         hook_invocation_cwd: c.cwd.clone(),
         backend: plan.backend,
+        backend_required: plan.backend_request.is_some()
+            || std::env::var_os("SIMGIT_POPULATE").is_some(),
         lifecycle: String::new(),
         git_readiness: "pending".into(),
         environment_readiness: "pending".into(),
@@ -610,11 +614,21 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
                 )?;
                 stage(c, w, "mount_requested", events)?;
             }
-            w.backend = if let Some((_, layer)) = &lower {
-                worktree::materialize_with_dependencies(&w.path, &w.backend, Some(layer))?
-            } else {
-                worktree::materialize_registered(&w.path, &w.backend)?
-            };
+            let selected = worktree::materialize_registered(
+                &w.path,
+                &w.backend,
+                lower.as_ref().map(|(_, path)| path.as_path()),
+                w.backend_required,
+            )?;
+            if selected != w.backend {
+                let reason = format!(
+                    "{} unavailable for registered checkout; using {selected}",
+                    w.backend
+                );
+                eprintln!("cowtree: {reason}");
+                w.degraded_reason = Some(reason);
+                w.backend = selected;
+            }
         }
         if w.backend != "overlay" {
             if let Some(key) = w.dependency_lower.take() {
@@ -629,7 +643,6 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
                 {
                     fs::remove_file(w.git_admin_dir.join("cowtree-dependency-lower"))?;
                 }
-                w.degraded_reason = Some("mount rejected; registered checkout retained".into());
             }
         }
         w.source_snapshot = fs::read_to_string(w.git_admin_dir.join("cowtree-source"))

@@ -225,10 +225,7 @@ pub(crate) fn print_path(path: &Path) -> std::io::Result<()> {
     out.write_all(b"\n")
 }
 
-pub(crate) use add::{
-    materialize_registered, materialize_with_dependencies, registered_backend,
-    registered_backend_for,
-};
+pub(crate) use add::{materialize_registered, registered_backend, registered_backend_for};
 pub(crate) use overlay::{
     deactivate_registered, healthy_registered, registered_upper, repair_registered,
     restore_deactivated, retained_upper,

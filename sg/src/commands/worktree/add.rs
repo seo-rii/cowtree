@@ -928,7 +928,10 @@ fn overlay_source_compatible(
         return Ok(true);
     }
     let oid = std::str::from_utf8(&tree.stdout)?.trim_end();
-    let entries = git_output_at(cwd, ["ls-tree", "-r", "-z", "--name-only", oid])?;
+    let entries = git_output_at(
+        cwd,
+        ["ls-tree", "--full-tree", "-r", "-z", "--name-only", oid],
+    )?;
     if !entries.status.success() {
         return Err(git_failure("inspect overlay source paths", &entries));
     }
@@ -941,14 +944,11 @@ fn overlay_source_compatible(
 /// Materialize only after Git allocated the actual HEAD, admin and final path.
 /// A partial failure retains the registered path. Replaying a hard reset over
 /// a partly populated worktree would overwrite edits made during the failure.
-pub(crate) fn materialize_registered(target: &Path, requested: &str) -> Result<String> {
-    materialize_with_dependencies(target, requested, None)
-}
-
-pub(crate) fn materialize_with_dependencies(
+pub(crate) fn materialize_registered(
     target: &Path,
     requested: &str,
     deps: Option<&Path>,
+    backend_required: bool,
 ) -> Result<String> {
     anyhow::ensure!(
         is_empty_linked_worktree(target),
@@ -965,6 +965,11 @@ pub(crate) fn materialize_with_dependencies(
         || (requested == "overlay"
             && !overlay_source_compatible(target, target, Some(actual.as_ref()))?)
     {
+        anyhow::ensure!(
+            !backend_required,
+            "CWT_CAPABILITY_UNAVAILABLE: {requested} cannot materialize registered HEAD {actual} at {}",
+            target.display()
+        );
         populate_git(
             target,
             &[],
@@ -976,7 +981,7 @@ pub(crate) fn materialize_with_dependencies(
         "cow-clone" => populate_clone(&repo, target, &actual, &[])?,
         "overlay" => {
             if let Err(error) = populate_overlay(&repo, target, &actual, deps) {
-                if !overlay::unavailable(&error) || std::env::var_os("SIMGIT_POPULATE").is_some() {
+                if !overlay::unavailable(&error) || backend_required {
                     return Err(error);
                 }
                 overlay::undo_unmounted_intent(&repo.common_git_dir, target, &actual)?;
@@ -985,9 +990,6 @@ pub(crate) fn materialize_with_dependencies(
                     "CWT_RECOVERY_REQUIRED: destination changed after mount refusal"
                 );
                 run_git_at(target, ["read-tree", "-m", "-u", "HEAD"])?;
-                eprintln!(
-                    "fuse-overlayfs became unavailable; completed the registered worktree with Git"
-                );
                 return Ok("git-checkout".into());
             }
         }

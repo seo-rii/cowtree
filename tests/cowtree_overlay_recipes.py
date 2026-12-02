@@ -125,6 +125,28 @@ def check(binary, root):
         assert not os.path.ismount(root / "first")
         run(root / "bin/git", "worktree", "prune")
         assert os.path.ismount(root / "first")
+
+        (repo / ".cowtree.toml").write_text('version=1\n[workspace]\nbackend="fuse-overlayfs"\n')
+        shim = root / "bin/git"
+        run(shim, "worktree", "add", root / "implicit-bad", cwd=repo / "layer", ok=False)
+        assert not (root / "implicit-bad").exists()
+        git("show-ref", "--verify", "--quiet", "refs/heads/implicit-bad", ok=False)
+
+        # A matching local branch has priority over the incompatible current HEAD.
+        git("branch", "eligible", "HEAD^")
+        run(shim, "worktree", "add", root / "eligible")
+        assert os.path.ismount(root / "eligible")
+        assert git("rev-parse", "HEAD", cwd=root / "eligible") == git("rev-parse", "HEAD^")
+
+        # Remote guessing belongs to Git. An incompatible inferred HEAD
+        # retains the registration and cannot switch to a native checkout.
+        git("remote", "add", "fixture", str(repo))
+        git("update-ref", "refs/remotes/fixture/from-remote", "HEAD")
+        git("config", "worktree.guessRemote", "true")
+        run(shim, "worktree", "add", root / "from-remote", ok=False)
+        assert git("rev-parse", "HEAD", cwd=root / "from-remote") == git("rev-parse", "HEAD")
+        assert not (root / "from-remote/layer/.wh.entry").exists()
+        assert not os.path.ismount(root / "from-remote")
     finally:
         for item in root.iterdir():
             if os.path.ismount(item):
