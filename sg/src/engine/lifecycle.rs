@@ -432,8 +432,29 @@ fn check_removable(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             );
         }
     }
+    check_protected_refs(c, w)
+}
+
+// The live admin dir remains usable after its working directory is archived.
+// Check again immediately before taking the registration out of Git's ref store.
+fn check_protected_refs(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    const PRIVATE: [&str; 3] = ["refs/worktree/", "refs/bisect/", "refs/rewritten/"];
+    let shared = |filter: &str| -> Result<bool> {
+        let refs = output(c.at(&c.common_dir).args([
+            "--no-replace-objects",
+            "for-each-ref",
+            filter,
+            "--format=%(refname)",
+        ]))?;
+        Ok(refs.split(|&b| b == b'\n').any(|name| {
+            !name.is_empty()
+                && !PRIVATE
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix.as_bytes()))
+        }))
+    };
     let branch = c
-        .at(&w.path)
+        .at(&w.git_admin_dir)
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()?;
     ensure!(
@@ -441,22 +462,38 @@ fn check_removable(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
         "cannot identify HEAD"
     );
     if !branch.stdout.starts_with(b"refs/heads/") {
-        let refs = output(c.at(&c.common_dir).args([
-            "--no-replace-objects",
-            "for-each-ref",
-            &format!("--contains={}", oid(c, &w.path)?),
-            "--format=%(refname)",
-        ]))?;
-        let private = [
-            b"refs/worktree/".as_slice(),
-            b"refs/bisect/",
-            b"refs/rewritten/",
-        ];
         ensure!(
-            refs.split(|&b| b == b'\n')
-                .any(|name| !name.is_empty()
-                    && !private.iter().any(|prefix| name.starts_with(prefix))),
+            shared(&format!("--contains={}", oid(c, &w.git_admin_dir)?))?,
             "detached HEAD has no containing shared ref; preserve it before removal"
+        );
+    }
+    // Ask Git for this workspace's actual refs, including reftable. A
+    // symbolic HEAD on a shared branch says nothing about these objects.
+    let private = output(
+        c.at(&w.git_admin_dir)
+            .args([
+                "--no-replace-objects",
+                "for-each-ref",
+                "--format=%(objecttype) %(objectname) %(refname)",
+            ])
+            .args(PRIVATE),
+    )?;
+    for row in private.split(|&b| b == b'\n').filter(|row| !row.is_empty()) {
+        let mut fields = row.splitn(3, |&b| b == b' ');
+        let kind = fields.next().unwrap();
+        let oid = std::str::from_utf8(fields.next().context("missing private ref object")?)?;
+        let name = fields.next().context("missing private ref name")?;
+        // An annotated tag carries its own object; a branch reaching its
+        // peeled commit alone would not preserve the annotation.
+        let filter = if kind == b"commit" {
+            "--contains"
+        } else {
+            "--points-at"
+        };
+        ensure!(
+            shared(&format!("{filter}={oid}"))?,
+            "worktree-private ref {} has no protecting shared ref; preserve {oid} before removal",
+            String::from_utf8_lossy(name)
         );
     }
     Ok(())
@@ -759,6 +796,8 @@ fn finish_removal(
     admin: &Path,
 ) -> Result<()> {
     if !admin.try_exists()? {
+        check_git_operation(w)?;
+        check_protected_refs(c, w)?;
         guard_archive(c, w, files, &w.git_admin_dir, false)?;
         fs::rename(&w.git_admin_dir, admin)?;
         File::open(w.git_admin_dir.parent().unwrap())?.sync_all()?;

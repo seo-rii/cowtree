@@ -504,6 +504,64 @@ fn detached_tip_can_be_retired_after_a_ref_is_created_for_it() {
 }
 
 #[test]
+fn attached_worktree_keeps_its_private_commit_reachable_through_gc() {
+    let root = fixture();
+    let repo = root.0.join("repo");
+    git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+    let w = report(&root, &["add", "--ephemeral", "-b", "topic", "../wt"]);
+    let wt = root.0.join("wt");
+    git(&wt, &["switch", "--detach"]);
+    fs::write(wt.join("tracked"), "saved work").unwrap();
+    git(&wt, &["commit", "-aqm", "private work"]);
+    let oid = String::from_utf8(git(&wt, &["rev-parse", "HEAD"]).stdout).unwrap();
+    let oid = oid.trim();
+    for ns in ["worktree", "bisect", "rewritten"] {
+        git(&wt, &["update-ref", &format!("refs/{ns}/save"), oid]);
+    }
+    git(&wt, &["switch", "topic"]);
+    for ns in ["worktree", "bisect", "rewritten"] {
+        refused(&root, &["remove", "../wt"], "worktree-private ref");
+        let gc = report(&root, &["gc"]);
+        assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
+        assert!(
+            !String::from_utf8(git(&repo, &["prune", "--dry-run", "--expire=now"]).stdout)
+                .unwrap()
+                .contains(oid)
+        );
+        if ns != "rewritten" {
+            git(&wt, &["update-ref", "-d", &format!("refs/{ns}/save")]);
+        }
+    }
+    git(&repo, &["branch", "saved", oid]);
+    assert_eq!(
+        report(&root, &["gc"])["retired"][0]["workspace_id"],
+        w["workspace_id"]
+    );
+    assert_eq!(git(&repo, &["show", "saved:tracked"]).stdout, b"saved work");
+}
+
+#[test]
+fn private_annotated_tag_needs_its_tag_object_preserved() {
+    let root = fixture();
+    let repo = root.0.join("repo");
+    report(&root, &["add", "-b", "topic", "../wt"]);
+    let wt = root.0.join("wt");
+    git(&wt, &["tag", "-a", "-m", "preserve annotation", "source"]);
+    git(
+        &wt,
+        &["update-ref", "refs/worktree/archive", "refs/tags/source"],
+    );
+    git(&wt, &["tag", "-d", "source"]);
+    refused(&root, &["remove", "../wt"], "refs/worktree/archive");
+    git(
+        &wt,
+        &["update-ref", "refs/tags/saved", "refs/worktree/archive"],
+    );
+    report(&root, &["remove", "../wt"]);
+    assert_eq!(git(&repo, &["cat-file", "-t", "saved"]).stdout, b"tag\n");
+}
+
+#[test]
 fn active_git_operation_blocks_gc_even_with_clean_porcelain() {
     let root = fixture();
     let w = report(
@@ -1064,6 +1122,19 @@ exec git "$@"
     assert_eq!(fs::read(wt.join("new-owner")).unwrap(), b"reused path");
     assert!(admin.join("index").is_file());
     fs::rename(&wt, root.0.join("moved-aside")).unwrap();
+    git(
+        &admin,
+        &["update-ref", "refs/worktree/late", "HEAD:tracked"],
+    );
+    refused(&root, &["repair"], "refs/worktree/late");
+    git(
+        &admin,
+        &[
+            "update-ref",
+            "refs/tags/keep-late-object",
+            "refs/worktree/late",
+        ],
+    );
     for _ in 0..2 {
         report(&root, &["repair"]);
         assert!(report(&root, &["status"]).as_array().unwrap().is_empty());

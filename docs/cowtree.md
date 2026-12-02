@@ -80,7 +80,11 @@ verified pointers in archives created by earlier versions. For overlays,
 the separate upper and recovery pin are retained as well. This can cost
 disk space after removal. Inspect retained data before reclaiming it.
 Cowtree keeps a worktree during an active Git index operation and when its
-only protecting ref belongs to the worktree itself. For tracked files marked assume-unchanged or skip-worktree, cowtree
+only protecting ref belongs to the worktree itself. This includes commits
+saved in private refs after switching back to a branch. Preserve these
+commits on a shared branch or tag before removing the worktree. A private
+ref pointing to a tag object, tree, or blob can be preserved by copying the
+ref to a shared tag. For tracked files marked assume-unchanged or skip-worktree, cowtree
 checks the working bytes through a private Git index before retirement.
 Edits in those files prevent removal. Repair restores a missing
 manager lock and reports a conflicting native user lock.
