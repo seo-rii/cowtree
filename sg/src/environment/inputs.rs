@@ -649,6 +649,39 @@ pub(super) fn load_with_local_configs(
     let mut ready = Sha256::new();
     tree::field(&mut ready, key.as_bytes());
     if !kits.is_empty() {
+        // Kit emits declarations for environment names (including private
+        // names and configurable prefixes). Values never enter this key.
+        let names: std::collections::BTreeSet<_> = env::vars_os().map(|(name, _)| name).collect();
+        for name in names {
+            tree::field(&mut ready, name.as_os_str().as_bytes());
+        }
+        // Sync uses Vite development mode. kit.env.dir may select a nested
+        // directory, including locally ignored files. Observe metadata only.
+        for rel in files(
+            &project,
+            &[
+                "ls-files",
+                "-co",
+                "--exclude=node_modules/",
+                "-z",
+                "--",
+                ":(glob)**/.env",
+                ":(glob)**/.env.local",
+                ":(glob)**/.env.development",
+                ":(glob)**/.env.development.local",
+            ],
+        )? {
+            match project.join(&rel).symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    tree::field(&mut ready, rel.as_os_str().as_bytes());
+                    tree::field(&mut ready, &meta.ctime().to_le_bytes());
+                    tree::field(&mut ready, &meta.ctime_nsec().to_le_bytes());
+                }
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
         // SvelteKit's generated types depend on the checked-out route layout.
         // Keep checkout identity out of the reusable dependency snapshot key.
         let head = crate::git_runner::command(&project)?

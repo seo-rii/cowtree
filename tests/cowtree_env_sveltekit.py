@@ -117,6 +117,21 @@ def exercise(binary, root, custom_out_dir=False):
         run(binary, "prepare", target)
         assert ambient.is_file()
         run(tsc, "--noEmit", cwd=target)
+        env["PUBLIC_COWTREE_NEW"] = "ordinary"
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        run(binary, "prepare", target)
+        assert "export const PUBLIC_COWTREE_NEW" in ambient.read_text()
+        env["PUBLIC_COWTREE_NEW"] = "new value of the same type"
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "ready"
+        del env["PUBLIC_COWTREE_NEW"]
+        local_env = target / ".env.development.local"
+        local_env.write_text("PUBLIC_COWTREE_MODE_LOCAL=example\n")
+        run(binary, "prepare", target)
+        assert "export const PUBLIC_COWTREE_MODE_LOCAL" in ambient.read_text()
+        assert "export const PUBLIC_COWTREE_NEW" not in ambient.read_text()
+        local_env.unlink()
+        run(binary, "prepare", target)
+        assert "export const PUBLIC_COWTREE_MODE_LOCAL" not in ambient.read_text()
         shop = target / routes / "shop" / "+page.svelte"
         shop.parent.mkdir()
         shop.write_text("<h1>Shop</h1>")
