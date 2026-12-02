@@ -62,6 +62,14 @@ def check(binary, root):
         first = add("first")
         assert first["backend"] == "overlay"
         assert git("rev-parse", "--verify", "ORIG_HEAD", cwd=root / "first") == git("rev-parse", "HEAD")
+        policy_snapshots = {}
+        for boolean in ("0", "off", "1", "true"):
+            env["GIT_ATTR_NOSYSTEM"] = boolean
+            policy_snapshots[boolean] = add("system-attrs-" + boolean)["source_snapshot"]
+        del env["GIT_ATTR_NOSYSTEM"]
+        assert policy_snapshots["0"] == policy_snapshots["off"]
+        assert policy_snapshots["1"] == policy_snapshots["true"]
+        assert policy_snapshots["0"] != policy_snapshots["1"]
         restricted = add("restricted", mask=0o077)
         git("worktree", "add", "-q", "--detach", root / "native-mask", mask=0o077)
         assert first["source_snapshot"] != restricted["source_snapshot"]
