@@ -534,7 +534,22 @@ fn local_grant_change_applies_to_ready_worktree_and_preserves_destination_edits(
     fs::write(&copy, b"workspace")?;
     f.ok(&["enable", "--preset", "bun-sveltekit"])?;
     f.ok(&["prepare", "../work"])?;
-    assert_eq!(fs::read(copy)?, b"workspace");
+    assert_eq!(fs::read(&copy)?, b"workspace");
+    fs::remove_file(&copy)?;
+    assert_eq!(
+        f.ok(&["status", "../work"])?[0]["environment_readiness"],
+        "stale"
+    );
+    f.ok(&["prepare", "../work"])?;
+    assert_eq!(fs::read(&copy)?, b"local");
+    fs::remove_file(&copy)?;
+    symlink(f.repo.join("settings.private"), &copy)?;
+    assert_eq!(
+        f.ok(&["status", "../work"])?[0]["environment_readiness"],
+        "stale"
+    );
+    assert!(!f.cowtree(&["prepare", "../work"])?.status.success());
+    assert!(copy.symlink_metadata()?.is_symlink());
     Ok(())
 }
 

@@ -740,6 +740,21 @@ pub fn outputs_present(common: &Path, project: &Path) -> Result<bool> {
         return Ok(false);
     }
     let root = project.canonicalize()?;
+    let policy = crate::journal::read(&policy(common))?;
+    let copies = local_policy(common, &policy)?;
+    if !copies.is_null() {
+        let paths: Vec<StoredPath> = serde_json::from_value(copies["paths"].clone())?;
+        for StoredPath(path) in paths {
+            tree::real_parents(&root, tree::relative(&path)?)?;
+            if !root
+                .join(path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            {
+                return Ok(false);
+            }
+        }
+    }
     for name in ["required", "packages", "required_files"] {
         let Some(required) = saved[name].as_array() else {
             return Ok(false);
