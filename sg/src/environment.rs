@@ -496,6 +496,36 @@ fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
                     if entry.file_type()?.is_dir() {
                         dirs.push(rel);
                     } else if entry.file_name() == "$types.d.ts" {
+                        ensure!(
+                            entry.file_type()?.is_file(),
+                            "unexpected Kit declaration symlink"
+                        );
+                        let declaration = fs::read_to_string(entry.path())?;
+                        for name in [
+                            "proxy+page",
+                            "proxy+layout",
+                            "proxy+page.server",
+                            "proxy+layout.server",
+                        ] {
+                            if declaration.contains(&format!("import('./{name}.js')")) {
+                                let proxy = ["ts", "tsx", "js", "jsx"]
+                                    .into_iter()
+                                    .map(|ext| dir.join(format!("{name}.{ext}")))
+                                    .find(|path| {
+                                        project
+                                            .join(path)
+                                            .symlink_metadata()
+                                            .is_ok_and(|m| m.is_file())
+                                    })
+                                    .with_context(|| {
+                                        format!(
+                                            "Kit declaration {} references missing {name}",
+                                            rel.display()
+                                        )
+                                    })?;
+                                files.push(proxy);
+                            }
+                        }
                         files.push(rel);
                     }
                 }
@@ -507,6 +537,80 @@ fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
     files.push(tsconfig);
     files.sort();
     Ok(files)
+}
+
+// Kit's incremental cache can suppress regeneration when just one file in
+// a route's output directory vanished. Set aside its generated metadata for
+// this sync; restore it if Kit exits without publishing a replacement.
+fn sync_kit(
+    project: &Path,
+    kit: &Path,
+    previous: &Value,
+    command: Command,
+    lease: &File,
+) -> Result<()> {
+    let mut backup = None;
+    if let (Some(saved), Ok(config)) = (
+        previous["required_files"].as_array(),
+        kit_tsconfig(&project.join(kit)),
+    ) {
+        let config = kit.join(config);
+        let types = config.parent().unwrap().join("types");
+        let known = saved.iter().filter_map(Value::as_str).map(Path::new);
+        if known.clone().any(|path| path == config)
+            && ((previous["layout"] != 4 && kit_required_files(project, kit).is_err())
+                || known.clone().filter(|p| p.starts_with(&types)).any(|p| {
+                    !project
+                        .join(p)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                }))
+        {
+            let path = types.join("route_meta_data.json");
+            tree::real_parents(project, &config)?;
+            if project
+                .join(&types)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+                && project.join(&path).try_exists()?
+            {
+                tree::real_parents(project, &path)?;
+                // A full Kit regeneration removes extra files under its route
+                // directories. A missing receipt entry never grants permission
+                // to discard an unrecognized file left there by a user.
+                let mut dirs = vec![types.clone()];
+                while let Some(dir) = dirs.pop() {
+                    for entry in fs::read_dir(project.join(&dir))? {
+                        let entry = entry?;
+                        let rel = dir.join(entry.file_name());
+                        if entry.file_type()?.is_dir() {
+                            dirs.push(rel);
+                        } else {
+                            ensure!(entry.file_type()?.is_file() && (rel == path || known.clone().any(|p| p == rel)),
+                                "Kit type regeneration could remove {}; preserve it outside the generated types directory before preparing", rel.display());
+                        }
+                    }
+                }
+                let path = project.join(path);
+                ensure!(
+                    path.symlink_metadata()?.is_file(),
+                    "unexpected Kit route metadata symlink"
+                );
+                serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&fs::read(&path)?)
+                    .context("unrecognized Kit route metadata; preserved")?;
+                let stage = Temporary::create(&project.join(config.parent().unwrap()))?;
+                fs::rename(&path, stage.0.join("metadata"))?;
+                backup = Some((path, stage));
+            }
+        }
+    }
+    let result = run(command, "svelte-kit sync", &[lease]);
+    if let Some((path, stage)) = backup {
+        if !path.try_exists()? {
+            fs::rename(stage.0.join("metadata"), path)?;
+        }
+    }
+    result
 }
 
 pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
@@ -623,7 +727,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         );
         let mut command = Command::new(exe);
         command.current_dir(&cwd).arg("sync");
-        run(command, "svelte-kit sync", &[&lease])?;
+        sync_kit(project, kit, &previous, command, &lease)?;
         kit_files.extend(kit_required_files(project, kit)?);
     }
     // With unchanged inputs, a successful incremental sync must restore the
@@ -723,7 +827,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     }
     write_json(
         &receipt,
-        &json!({"schema":1, "layout":3, "key":input.readiness_key, "roots":roots, "required":required,
+        &json!({"schema":1, "layout":4, "key":input.readiness_key, "roots":roots, "required":required,
             "required_files":kit_files, "packages":installed, "package_digests":package_digests}),
     )?;
     Ok(EnvironmentReport {
@@ -741,7 +845,7 @@ pub(crate) fn tree_digest(path: &Path) -> Result<String> {
 /// an entire node_modules tree.
 pub fn outputs_present(common: &Path, project: &Path) -> Result<bool> {
     let saved = read_receipt(&receipt(common, project)?)?;
-    if saved["layout"] != 3 {
+    if saved["layout"] != 4 {
         return Ok(false);
     }
     let root = project.canonicalize()?;

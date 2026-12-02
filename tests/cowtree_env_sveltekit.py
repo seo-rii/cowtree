@@ -65,6 +65,9 @@ def exercise(binary, root, custom_out_dir=False):
         files[".gitignore"] += "custom-kit\n"
         files["app/matchers/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
         files[routes + "/[n=count]/+page.svelte"] = "<p>Number</p>"
+        files[routes + "/[n=count]/+page.ts"] = (
+            "import type {PageLoad} from './$types'; export const load: PageLoad = () => ({n: 1});"
+        )
     for rel, value in files.items():
         path = project / rel
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -143,6 +146,20 @@ def exercise(binary, root, custom_out_dir=False):
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         run(binary, "prepare", target)
         assert shop_types.is_file()
+        proxy = target / "custom-kit/types" / routes / "[n=count]/proxy+page.ts"
+        assert "import('./proxy+page.js')" in (proxy.parent / "$types.d.ts").read_text()
+        user_file = proxy.parent / "proxy+notes.ts"
+        user_file.write_text("// private notes")
+        proxy.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        preserve = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert preserve.returncode and b"proxy+notes.ts" in preserve.stderr
+        assert user_file.read_text() == "// private notes"
+        user_file.rename(target / "saved-notes.ts")
+        run(binary, "prepare", target)
+        assert proxy.is_file()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "ready"
+        run(tsc, "--noEmit", cwd=target)
         matcher = target / "app/matchers/count.ts"
         matcher.unlink()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
