@@ -542,12 +542,7 @@ fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
 // A missing Kit route cache, or a forced type rebuild, allows Kit to
 // remove siblings of the generated files. Check its previous output before
 // Bun lifecycle scripts as well as before our explicit sync.
-fn kit_rebuild_metadata(
-    project: &Path,
-    kit: &Path,
-    previous: &Value,
-    after_install: bool,
-) -> Result<Option<PathBuf>> {
+fn kit_rebuild_metadata(project: &Path, kit: &Path, previous: &Value) -> Result<Option<PathBuf>> {
     let Some(saved) = previous["required_files"].as_array() else {
         return Ok(None);
     };
@@ -598,12 +593,17 @@ fn kit_rebuild_metadata(
         }
     }
     let cache = types.join("route_meta_data.json");
-    let has_cache = match project.join(&cache).symlink_metadata() {
+    let metadata = match project.join(&cache).symlink_metadata() {
         Ok(meta) => {
             ensure!(meta.is_file(), "unexpected Kit route metadata symlink");
-            true
+            Some(
+                serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&fs::read(
+                    project.join(&cache),
+                )?)
+                .context("unrecognized Kit route metadata; preserved")?,
+            )
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
     // Even intact outputs may be rewritten when a route was edited or
@@ -620,9 +620,9 @@ fn kit_rebuild_metadata(
             }
             let mut recorded = rel == cache || known.contains(rel.as_path());
             if !recorded && kind.is_file() {
-                // A Bun lifecycle script can run Kit sync and generate new
-                // routes between our two checks. The first check establishes
-                // that these unrecorded outputs were absent before install.
+                // The dev server or a Bun install script can generate an
+                // entire new route after the previous receipt. Verify its
+                // declaration against Kit's route metadata and source path.
                 let declaration = dir.join("$types.d.ts");
                 let stem = rel.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 let proxy = matches!(
@@ -639,11 +639,21 @@ fn kit_rebuild_metadata(
                         .is_ok_and(|m| m.is_file())
                 {
                     let content = fs::read_to_string(project.join(&declaration))?;
-                    let generated = after_install
-                        && content.starts_with("import type * as Kit from '@sveltejs/kit';")
-                        && content
-                            .lines()
-                            .any(|line| line.starts_with("type RouteId = "));
+                    let id = content
+                        .lines()
+                        .find_map(|line| line.strip_prefix("type RouteId = '")?.strip_suffix("';"));
+                    let route_dir = dir.strip_prefix(&types)?;
+                    let generated = content
+                        .starts_with("import type * as Kit from '@sveltejs/kit';")
+                        && id.is_some_and(|id| {
+                            metadata
+                                .as_ref()
+                                .is_some_and(|routes| routes.contains_key(id))
+                                && id
+                                    .strip_prefix('/')
+                                    .is_some_and(|route| route_dir.ends_with(route))
+                        })
+                        && project.join(kit).join(route_dir).is_dir();
                     // Layout 3 omitted the proxy imported by a recorded declaration.
                     let legacy = previous["layout"] == 3 && known.contains(declaration.as_path());
                     recorded = (generated && rel == declaration)
@@ -663,15 +673,12 @@ fn kit_rebuild_metadata(
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file())
     });
-    if !has_cache
+    if metadata.is_none()
         || (!incomplete && (previous["layout"] == 4 || kit_required_files(project, kit).is_ok()))
     {
         return Ok(None);
     }
-    let path = project.join(cache);
-    serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&fs::read(&path)?)
-        .context("unrecognized Kit route metadata; preserved")?;
-    Ok(Some(path))
+    Ok(Some(project.join(cache)))
 }
 
 fn sync_kit(
@@ -681,7 +688,7 @@ fn sync_kit(
     command: Command,
     lease: &File,
 ) -> Result<()> {
-    let Some(path) = kit_rebuild_metadata(project, kit, previous, true)? else {
+    let Some(path) = kit_rebuild_metadata(project, kit, previous)? else {
         return run(command, "svelte-kit sync", &[lease]);
     };
     let stage = Temporary::create(path.parent().unwrap().parent().unwrap())?;
@@ -715,7 +722,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let input = authorized(common_dir, project)?;
     let previous = read_receipt(&receipt)?;
     for kit in &input.kits {
-        kit_rebuild_metadata(project, kit, &previous, false)?;
+        kit_rebuild_metadata(project, kit, &previous)?;
     }
     let outputs: Vec<_> = input
         .modules

@@ -152,6 +152,16 @@ def exercise(binary, root, custom_out_dir=False):
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         run(binary, "prepare", target)
         assert shop_types.is_file()
+        # Kit may also discover an added route in an already running dev
+        # session, before the next managed prepare sees its new declaration.
+        editor_route = target / routes / "editor" / "+page.svelte"
+        editor_route.parent.mkdir()
+        editor_route.write_text("<p>Editor</p>")
+        run(target / "node_modules/.bin/svelte-kit", "sync", cwd=target)
+        editor_types = target / "custom-kit/types" / routes / "editor/$types.d.ts"
+        assert editor_types.is_file()
+        run(binary, "prepare", target)
+        assert editor_types.is_file()
         proxy = target / "custom-kit/types" / routes / "[n=count]/proxy+page.ts"
         assert "import('./proxy+page.js')" in (proxy.parent / "$types.d.ts").read_text()
         user_file = proxy.parent / "proxy+notes.ts"
