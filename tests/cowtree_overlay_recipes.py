@@ -43,6 +43,7 @@ def check(binary, root):
         # A normal index hook may generate files in the checked-out project.
         # Neither the original checkout nor a sealed baseline may receive them.
         hook = repo / ".git/hooks/post-index-change"
+        hook.parent.mkdir(exist_ok=True)
         marker = ".generated-index"
         hook.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD|$1|$2|${GIT_INDEX_FILE-}" >> .generated-index\n')
         hook.chmod(0o755)
