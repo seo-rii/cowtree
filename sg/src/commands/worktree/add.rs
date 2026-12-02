@@ -612,10 +612,8 @@ fn populate_by_file(target: &Path, baseline: &Path) -> Result<()> {
 /// index, re-recorded to describe the clone's own inodes; see `index`.
 fn adopt_baseline_index(target: &Path, baseline: &Path) -> Result<()> {
     let index = cow::baseline_index(baseline).context("baseline has no published index")?;
-    let git_dir = PathBuf::from(git_path_output(
-        target,
-        ["rev-parse", "--absolute-git-dir"],
-    )?);
+    let git_dir =
+        crate::engine::git_path(git_command_at(target)?.args(["rev-parse", "--absolute-git-dir"]))?;
     let worktree_index = git_dir.join("index");
     fs::copy(&index, &worktree_index).context("install baseline index")?;
     if let Err(error) = index::adopt_stat_data(&worktree_index, target) {
@@ -1310,10 +1308,9 @@ mod tests {
         )?;
         populate_by_file(&target, &baseline)?;
 
-        let git_dir = PathBuf::from(git_path_output(
-            &target,
-            ["rev-parse", "--absolute-git-dir"],
-        )?);
+        let git_dir = crate::engine::git_path(
+            git_command_at(&target)?.args(["rev-parse", "--absolute-git-dir"]),
+        )?;
         let installed = git_dir.join("index");
         let adopted = fixture.root.join("per-file-adopted.index");
         fs::copy(&installed, &adopted)?;
