@@ -217,6 +217,14 @@ pub(super) fn emit(value: &serde_json::Value) {
     );
 }
 
+pub(crate) fn print_path(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = std::io::stdout().lock();
+    out.write_all(path.as_os_str().as_bytes())?;
+    out.write_all(b"\n")
+}
+
 pub(crate) use add::{
     materialize_registered, materialize_with_dependencies, registered_backend,
     registered_backend_for,

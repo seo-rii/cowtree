@@ -7,6 +7,7 @@ mod call_counts;
 mod deleted_worktrees;
 mod doctor_and_output;
 mod locks;
+mod managed_paths;
 mod maintenance;
 mod remove;
 mod repo_discovery;
