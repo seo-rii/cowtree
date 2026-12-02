@@ -689,6 +689,12 @@ pub(super) fn allocate_git_worktree(
     // order in which `sparse-checkout set` materializes the cone itself.
     register_worktree(repo, branch, target, base, kind)?;
     if let Err(error) = populate_git(target, sparse) {
+        if !safe_native_rollback(target, base).unwrap_or(false) {
+            return Err(error.context(format!(
+                "CWT_RECOVERY_REQUIRED: preserved registered worktree at {} because checkout or hook changes could not be ruled out",
+                target.display()
+            )));
+        }
         return Err(rolled_back(
             repo,
             target,
@@ -701,7 +707,6 @@ pub(super) fn allocate_git_worktree(
 }
 
 fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
-    let hook_may_edit = cow::index_hook_possible(target, &cow::checkout_config(target)?)?;
     if sparse.is_empty() {
         run_git_at(
             target,
@@ -714,7 +719,27 @@ fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
         reapply_sparse(target)?;
         run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
     }
-    verify_checkout_status(target, !hook_may_edit)
+    verify_checkout_status(target, true)
+}
+
+/// A hook may change its own configuration, stage changes, commit, or write
+/// ignored files. Recheck the contents before a forced rollback, even if no
+/// hook is currently discoverable. Inspection failure preserves the worktree.
+fn safe_native_rollback(target: &Path, base: &str) -> Result<bool> {
+    if cow::index_hook_possible(target, &cow::checkout_config(target)?)?
+        || git_path_output(target, ["rev-parse", "HEAD"])? != base
+    {
+        return Ok(false);
+    }
+    let files = git_output_at(
+        target,
+        ["ls-files", "--others", "--modified", "--deleted", "-z"],
+    )?;
+    if !files.status.success() || !files.stdout.is_empty() {
+        return Ok(false);
+    }
+    let index = git_output_at(target, ["diff-index", "--cached", "--quiet", base, "--"])?;
+    Ok(index.status.success())
 }
 
 fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
@@ -1008,10 +1033,10 @@ fn warn_if_inside_repository(repo: &RepoContext, target: &Path) {
 }
 
 fn ensure_clean(worktree: &Path) -> Result<()> {
-    verify_checkout_status(worktree, true)
+    verify_checkout_status(worktree, false)
 }
 
-fn verify_checkout_status(worktree: &Path, require_clean: bool) -> Result<()> {
+fn verify_checkout_status(worktree: &Path, native_checkout: bool) -> Result<()> {
     // Verification must not refresh the index and trigger another user hook.
     let output = git_command_at(worktree)?
         .args(["status", "--porcelain"])
@@ -1020,7 +1045,11 @@ fn verify_checkout_status(worktree: &Path, require_clean: bool) -> Result<()> {
     if !output.status.success() {
         return Err(git_failure("git status --porcelain", &output));
     }
-    if require_clean && !output.stdout.is_empty() {
+    if !output.stdout.is_empty() {
+        if native_checkout && cow::index_hook_possible(worktree, &cow::checkout_config(worktree)?)?
+        {
+            return Ok(());
+        }
         bail!(
             "populated worktree does not match its index:\n{}",
             String::from_utf8_lossy(&output.stdout)

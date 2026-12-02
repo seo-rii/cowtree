@@ -1417,6 +1417,46 @@ const FAIL_POPULATION: &str = "if [ \"$1\" = -C ] && [ \"$3\" = status ]; then\n
        exit 1\n\
      fi\n";
 
+#[test]
+fn failed_checkout_status_preserves_index_hook_output_and_registration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for remove_hook in [false, true] {
+        let fixture = Fixture::new();
+        let hook = fixture.repo.join(".git/hooks/post-index-change");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let mut script = String::from("#!/bin/sh\nprintf 'saved by hook\\n' > scratch.ignore\n");
+        if remove_hook {
+            script.push_str("rm -- \"$0\"\n");
+        }
+        fs::write(&hook, script).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(fixture.repo.join(".git/info/exclude"), "scratch.ignore\n").unwrap();
+        let failed = fixture
+            .command()
+            .envs(git_wrapper(&fixture, FAIL_POPULATION))
+            .args(["add", "agent/preserved", "--path"])
+            .arg(&fixture.worktree)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success());
+        assert!(
+            stderr.contains("CWT_RECOVERY_REQUIRED")
+                && stderr.contains("simulated population failure"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read(fixture.worktree.join("scratch.ignore")).unwrap(),
+            b"saved by hook\n"
+        );
+        assert_eq!(
+            git_stdout(&fixture.worktree, &["branch", "--show-current"]).trim(),
+            "agent/preserved"
+        );
+    }
+}
+
 /// The rollback of a failed allocation must not hide why it failed, and must
 /// delete the branch the allocation created even when it is named `master`.
 #[test]
