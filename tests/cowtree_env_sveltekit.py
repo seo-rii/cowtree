@@ -60,10 +60,10 @@ def exercise(binary, root, custom_out_dir=False):
         files["src/env-check.ts"] = "export {PUBLIC_COWTREE_FIXTURE} from '$env/static/public';"
         routes = "app/pages"
         files[routes + "/+page.svelte"] = files.pop("src/routes/+page.svelte")
-        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages"}}};'
+        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages",params:"app/matchers"}}};'
         files["tsconfig.json"] = files["tsconfig.json"].replace(".svelte-kit", "custom-kit")
         files[".gitignore"] += "custom-kit\n"
-        files["src/params/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
+        files["app/matchers/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
         files[routes + "/[n=count]/+page.svelte"] = "<p>Number</p>"
     for rel, value in files.items():
         path = project / rel
@@ -143,12 +143,12 @@ def exercise(binary, root, custom_out_dir=False):
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         run(binary, "prepare", target)
         assert shop_types.is_file()
-        matcher = target / "src/params/count.ts"
+        matcher = target / "app/matchers/count.ts"
         matcher.unlink()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         failed = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
         assert failed.returncode and b"CWT_ENVIRONMENT_FAILED" in failed.stderr
-        matcher.write_text(files["src/params/count.ts"])
+        matcher.write_text(files["app/matchers/count.ts"])
         run(binary, "prepare", target)
         run("bun", "run", "check", cwd=target)
     return observations

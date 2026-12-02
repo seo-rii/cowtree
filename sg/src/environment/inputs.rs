@@ -693,6 +693,47 @@ pub(super) fn load_with_local_configs(
         // routes directory. This also covers custom page extensions without
         // evaluating the project's JS configuration during a status query.
         let mut paths = vec![":(glob)**/+*".to_owned()];
+        // The matcher directory and module extensions are configurable. A
+        // route segment [name=matcher] names the source to observe without
+        // executing configuration on a status query.
+        let routes = files(
+            &project,
+            &[
+                "ls-files",
+                "-co",
+                "--exclude-standard",
+                "--exclude=node_modules/",
+                "--exclude=.svelte-kit/",
+                "-z",
+                "--",
+                ":(glob)**/+*",
+            ],
+        )?;
+        let mut matchers = std::collections::BTreeSet::new();
+        for route in &routes {
+            for part in route.components() {
+                let Some(name) = part.as_os_str().to_str() else {
+                    continue;
+                };
+                for segment in name.split('[').skip(1) {
+                    let Some((_, matcher)) = segment
+                        .split(']')
+                        .next()
+                        .and_then(|param| param.split_once('='))
+                    else {
+                        continue;
+                    };
+                    if !matcher.is_empty()
+                        && matcher
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        matchers.insert(format!(":(glob)**/{matcher}.*"));
+                    }
+                }
+            }
+        }
+        paths.extend(matchers);
         for kit in &kits {
             for dir in ["src/routes", "src/params"] {
                 paths.push(format!(":(glob){}/**", kit.join(dir).display()));
