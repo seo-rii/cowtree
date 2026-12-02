@@ -154,6 +154,17 @@ touch "$root/close"
 wait "$holder"
 "$COWTREE" repair >/dev/null
 "$COWTREE" run "$busy" -- test -f tracked
-"$COWTREE" remove "$busy" >/dev/null
+busy_admin=$(git -C "$busy" rev-parse --absolute-git-dir)
+old_upper=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["overlay_dir"] + "/upper")' "$busy_admin/simgit-overlay")
+"$COWTREE" --json remove "$busy" >"$root/retired.json"
 test ! -e "$busy"
+retained=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["retained_files"])' "$root/retired.json")
+"$COWTREE" add -b replacement "$busy" >/dev/null
+[[ $(git -C "$busy" rev-parse --absolute-git-dir) == "$busy_admin" ]]
+for directory in "$retained" "$old_upper"; do
+    if git -C "$directory" rev-parse --absolute-git-dir >"$root/out" 2>"$root/err"; then
+        fail "Git in the retained directory still uses a live registration at $directory"
+    fi
+done
+"$COWTREE" remove "$busy" >/dev/null
 echo 'PASS: stacked mounts, overlapping mount namespaces and absent source lower preserve the Git index and user data'
