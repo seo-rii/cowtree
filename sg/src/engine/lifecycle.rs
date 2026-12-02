@@ -343,7 +343,7 @@ fn check_tracked(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
         flagged.push(0);
     }
     let mut status = c.at(&w.path);
-    status.args([
+    status.args(crate::git_runner::PRIVATE_INDEX_CONFIG).args([
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
@@ -370,6 +370,7 @@ fn check_tracked(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
         fs::copy(w.git_admin_dir.join("index"), &scratch)?;
         let mut update = c
             .at(&w.path)
+            .args(crate::git_runner::PRIVATE_INDEX_CONFIG)
             .args([
                 "-c",
                 "core.ignoreStat=false",

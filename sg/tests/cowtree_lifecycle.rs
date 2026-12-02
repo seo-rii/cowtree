@@ -562,6 +562,25 @@ fn private_annotated_tag_needs_its_tag_object_preserved() {
 }
 
 #[test]
+fn private_retirement_index_does_not_invoke_user_hooks() {
+    let root = fixture();
+    report(&root, &["add", "-b", "topic", "../wt"]);
+    let wt = root.0.join("wt");
+    git(&wt, &["update-index", "--assume-unchanged", "tracked"]);
+    let hook = root.0.join("hooks/post-index-change");
+    fs::write(&hook, b"#!/bin/sh\ncase \"$GIT_INDEX_FILE\" in *cowtree-inspect-*) echo LEAK >> \"$COUNTER\" ;; esac\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let count = root.0.join("count");
+    let before = fs::read(&count).unwrap();
+    fs::write(wt.join("tracked"), "hidden edit").unwrap();
+    refused(&root, &["remove", "../wt"], "tracked or staged changes");
+    assert_eq!(fs::read(&count).unwrap(), before);
+    fs::write(wt.join("tracked"), "committed").unwrap();
+    report(&root, &["remove", "../wt"]);
+    assert_eq!(fs::read(count).unwrap(), before);
+}
+
+#[test]
 fn active_git_operation_blocks_gc_even_with_clean_porcelain() {
     let root = fixture();
     let w = report(
