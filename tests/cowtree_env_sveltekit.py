@@ -155,6 +155,23 @@ def exercise(binary, root, custom_out_dir=False):
         proxy = target / "custom-kit/types" / routes / "[n=count]/proxy+page.ts"
         assert "import('./proxy+page.js')" in (proxy.parent / "$types.d.ts").read_text()
         user_file = proxy.parent / "proxy+notes.ts"
+        # Kit can rewrite an entire route even while all files in its
+        # previous receipt still exist. Exercise in-place edits and a move.
+        route_source = target / routes / "[n=count]"
+        page = route_source / "+page.ts"
+        user_file.write_text("// private notes")
+        page.write_text(page.read_text() + "\n// changed route input")
+        refused = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert refused.returncode and b"proxy+notes.ts" in refused.stderr
+        assert user_file.read_text() == "// private notes" and proxy.is_file()
+        moved = route_source.with_name("changed-route")
+        route_source.rename(moved)
+        refused = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert refused.returncode and b"proxy+notes.ts" in refused.stderr
+        assert user_file.read_text() == "// private notes" and proxy.is_file()
+        moved.rename(route_source)
+        user_file.unlink()
+        run(binary, "prepare", target)
         user_file.write_text("// private notes")
         proxy.unlink()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"

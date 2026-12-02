@@ -601,20 +601,9 @@ fn kit_rebuild_metadata(project: &Path, kit: &Path, previous: &Value) -> Result<
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    let incomplete = known.iter().any(|path| {
-        path.starts_with(&types)
-            && !project
-                .join(path)
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file())
-    });
-    if has_cache
-        && !incomplete
-        && (previous["layout"] == 4 || kit_required_files(project, kit).is_ok())
-    {
-        return Ok(None);
-    }
-    let mut dirs = vec![types];
+    // Even intact outputs may be rewritten when a route was edited or
+    // removed. Check their siblings before every preparation that runs Kit.
+    let mut dirs = vec![types.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(project.join(&dir))? {
             let entry = entry?;
@@ -652,7 +641,16 @@ fn kit_rebuild_metadata(project: &Path, kit: &Path, previous: &Value) -> Result<
                 "Kit type regeneration could remove {}; preserve it outside the generated types directory before preparing", rel.display());
         }
     }
-    if !has_cache {
+    let incomplete = known.iter().any(|path| {
+        path.starts_with(&types)
+            && !project
+                .join(path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+    });
+    if !has_cache
+        || (!incomplete && (previous["layout"] == 4 || kit_required_files(project, kit).is_ok()))
+    {
         return Ok(None);
     }
     let path = project.join(cache);
