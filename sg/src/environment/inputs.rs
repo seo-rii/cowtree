@@ -211,11 +211,9 @@ fn check_bun_globs(
     )? {
         let dir = manifest.parent().unwrap();
         if !locked.contains(dir) && project.join(&manifest).is_file() {
-            candidates.push(
-                dir.to_str()
-                    .context("non-UTF8 workspace candidate")?
-                    .to_owned(),
-            );
+            // Bun's glob API takes JS strings. The conversion is only used
+            // for matching; all filesystem access uses the original path.
+            candidates.push(dir.to_string_lossy().into_owned());
         }
     }
     if candidates.is_empty() {

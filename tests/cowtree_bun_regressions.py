@@ -214,7 +214,7 @@ def frozen_workspace_inputs(binary, root):
     run(binary, "enable", "--preset", "bun-sveltekit")
     brace = root / "brace"
     run(binary, "add", "--detach", brace)
-    bogus = brace / "fixtures/broken/package.json"
+    bogus = brace / "fixtures" / os.fsdecode(b"broken-\xff") / "package.json"
     bogus.parent.mkdir(parents=True)
     bogus.write_text("{ broken")
     assert json.loads(run(binary, "--json", "status", brace).stdout)[0]["environment_readiness"] == "ready"
