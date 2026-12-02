@@ -189,3 +189,57 @@ fn an_inaccessible_workspace_parent_does_not_hide_other_workspaces() {
     assert!(!cowtree(&f).arg("repair").output().unwrap().status.success());
     assert_eq!(fs::read(f.root.join("tasks")).unwrap(), b"moved");
 }
+
+#[test]
+fn provider_discovers_repositories_with_literal_path_bytes() {
+    for name in [
+        b"repo-\xff".as_slice(),
+        b"first\nsecond\n",
+        b" leading and trailing ",
+    ] {
+        let f = Fixture::new();
+        let repo = f.root.join(OsStr::from_bytes(name));
+        fs::rename(&f.repo, &repo).unwrap();
+        let cwd = repo.join("nested");
+        fs::create_dir(&cwd).unwrap();
+        success(
+            &cowtree(&f)
+                .current_dir(&cwd)
+                .arg("enable")
+                .output()
+                .unwrap(),
+        );
+        let target = f.root.join("target");
+        let allocation = json(
+            f.command()
+                .current_dir(&cwd)
+                .args(["--json", "add", "topic", "--path"])
+                .arg(&target)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(allocation["path"].as_str(), target.to_str());
+        assert!(crate::branch_exists(&repo, "topic"));
+        let state = json(
+            cowtree(&f)
+                .current_dir(&cwd)
+                .args(["--json", "status"])
+                .arg(&target)
+                .output()
+                .unwrap(),
+        );
+        let token = format!(
+            "cowtree:{}:{}",
+            state[0]["workspace_id"].as_str().unwrap(),
+            state[0]["generation"].as_u64().unwrap()
+        );
+        success(
+            &f.command()
+                .current_dir(&cwd)
+                .args(["--json", "remove", &token])
+                .output()
+                .unwrap(),
+        );
+        assert!(!target.exists());
+    }
+}

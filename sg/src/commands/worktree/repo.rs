@@ -163,21 +163,11 @@ pub(super) fn discover_repo(path: &Path) -> Result<RepoContext> {
 /// The top level of the working tree at `path` and its repository's common
 /// git dir, from one git: every command starts here.
 pub(super) fn working_tree_at(path: &Path) -> Result<(PathBuf, PathBuf)> {
-    let found = git_path_output(
-        path,
-        [
-            "rev-parse",
-            "--show-toplevel",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ],
+    crate::git_runner::directory_pair(
+        || git_command_at(path),
+        ["--show-toplevel", "--git-common-dir"],
     )
-    .context("not in a Git working tree")?;
-    let mut lines = found.lines();
-    let (Some(top_level), Some(common)) = (lines.next(), lines.next()) else {
-        bail!("not in a Git working tree: git rev-parse printed {found:?}");
-    };
-    Ok((PathBuf::from(top_level), PathBuf::from(common)))
+    .context("not in a Git working tree")
 }
 
 /// The outermost superproject of the submodule checked out at `main_worktree`,
@@ -202,23 +192,26 @@ fn find_superproject(main_worktree: &Path, common_git_dir: &Path) -> Option<Supe
     // the last, so the walk ends.
     let mut working_tree = None;
     let mut current = main_worktree.to_path_buf();
-    while let Some(parent) =
-        git_path_output(&current, ["rev-parse", "--show-superproject-working-tree"])
-            .ok()
-            .filter(|parent| !parent.is_empty())
-            .map(PathBuf::from)
-            .filter(|parent| *parent != current && current.starts_with(parent))
+    while let Some(parent) = crate::engine::git_path(
+        git_command_at(&current)
+            .ok()?
+            .args(["rev-parse", "--show-superproject-working-tree"]),
+    )
+    .ok()
+    .filter(|parent| !parent.as_os_str().is_empty())
+    .filter(|parent| *parent != current && current.starts_with(parent))
     {
         current = parent.clone();
         working_tree = Some(parent);
     }
     let working_tree = working_tree?;
-    let common = git_path_output(
-        &working_tree,
-        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
+    let common = crate::engine::git_path(git_command_at(&working_tree).ok()?.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ]))
     .ok()?;
-    let super_main = find_main_worktree(&working_tree, Path::new(&common));
+    let super_main = find_main_worktree(&working_tree, &common);
     let relative = main_worktree.strip_prefix(&working_tree).ok()?;
     let module_dir = format!(
         "{}-{}",
@@ -247,15 +240,14 @@ fn find_main_worktree(top_level: &Path, common_git_dir: &Path) -> PathBuf {
     let configured = crate::git_runner::command(common_git_dir)
         .ok()
         .and_then(|mut git| {
-            git.arg("--git-dir")
-                .arg(common_git_dir)
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .ok()
+            crate::engine::git_path(
+                git.arg("--git-dir")
+                    .arg(common_git_dir)
+                    .args(["rev-parse", "--show-toplevel"]),
+            )
+            .ok()
         })
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|top| canonical_path(Path::new(top.trim())))
+        .map(|top| canonical_path(&top))
         .filter(|top| *top != common);
     let main = if let Some(configured) = configured {
         configured
