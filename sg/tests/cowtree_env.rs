@@ -315,7 +315,7 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
     let fail = f.root.join("fail-install");
     fs::write(&fail, "")?;
-    let failed = f.cowtree(&["add", "-b", "feature", "../feature"])?;
+    let failed = f.cowtree(&["add", "--ephemeral", "-b", "feature", "../feature"])?;
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
     let err = String::from_utf8_lossy(&failed.stderr);
@@ -323,6 +323,8 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
     let before = f.ok(&["status", "../feature"])?;
     assert_eq!(before[0]["git_readiness"], "ready");
     assert_eq!(before[0]["lifecycle"], "environment_failed");
+    assert_eq!(before[0]["ephemeral"], true);
+    assert!(f.ok(&["gc"])?["retired"].as_array().unwrap().is_empty());
     let worktree = f.root.join("feature");
     assert!(worktree.join(".git").is_file());
     f.git(&["show-ref", "--verify", "--quiet", "refs/heads/feature"])?;
@@ -342,6 +344,7 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
     let recovered = f.ok(&["prepare", "../feature"])?;
     assert_eq!(recovered["workspace_id"], before[0]["workspace_id"]);
     assert_eq!(recovered["environment_readiness"], "ready");
+    assert_eq!(recovered["ephemeral"], true);
     assert_eq!(
         fs::read(worktree.join("node_modules/example/index.js"))?,
         b"package-bytes\n"
@@ -352,6 +355,7 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
         fs::read(f.root.join("install-calls"))?,
         b"install\ninstall\n"
     );
+    assert_eq!(f.ok(&["gc"])?["retired"][0]["workspace_id"], recovered["workspace_id"]);
     Ok(())
 }
 

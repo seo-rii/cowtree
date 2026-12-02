@@ -93,7 +93,8 @@ Edits in those files prevent removal. Repair and launch restore a missing
 manager lock and report a conflicting native user lock.
 
 Automatic workspace cleanup is opt-in. `cowtree add --ephemeral ...`
-creates an eligible workspace. `cowtree gc` applies the same safety checks
+records cleanup eligibility before checkout, including when environment preparation
+must be resumed. `cowtree gc` applies the same safety checks
 to each eligible workspace and reports skips. Persistent worktrees stay in
 place. Git branches survive retirement.
 

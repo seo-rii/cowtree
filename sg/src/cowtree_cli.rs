@@ -460,15 +460,8 @@ fn execute() -> Result<i32> {
                     } else {
                         engine::default_level(&c)?
                     };
-                    let w = engine::apply_create(
-                        engine::plan_create(&c, CreateRequest { args, path, level })?,
-                        &(),
-                    )?;
-                    let w = if ephemeral {
-                        engine::mark_ephemeral(&c, &w)?
-                    } else {
-                        w
-                    };
+                    let plan = engine::plan_create(&c, CreateRequest { args, path, level })?;
+                    let w = engine::apply_create(plan.with_ephemeral(ephemeral), &())?;
                     if cli.json {
                         serde_json::to_value(w)?
                     } else {

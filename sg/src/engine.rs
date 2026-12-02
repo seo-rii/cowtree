@@ -40,6 +40,15 @@ pub struct CreatePlan {
     pub destination: PathBuf,
     pub backend: String,
     backend_request: Option<String>,
+    ephemeral: bool,
+}
+
+impl CreatePlan {
+    /// Record eligibility for automatic retirement in the initial intent.
+    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
+        self
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -438,6 +447,7 @@ pub fn plan_create(c: &GitContext, request: CreateRequest) -> Result<CreatePlan>
         destination,
         backend: backend.into(),
         backend_request,
+        ephemeral: false,
     })
 }
 
@@ -466,7 +476,7 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
         schema: 1,
         workspace_id: id,
         generation: 1,
-        ephemeral: false,
+        ephemeral: plan.ephemeral,
         repo_id,
         path,
         git_admin_dir: PathBuf::new(),
