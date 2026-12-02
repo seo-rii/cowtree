@@ -190,6 +190,10 @@ if test -f custom-output; then out=custom-kit; fi
 mkdir -p "$out"
 pwd > "$out/tsconfig.json"
 touch "$out/ambient.d.ts"
+if test -f app/pages/search/+page.svelte; then
+  mkdir -p "$out/types/app/pages/search"
+  touch "$out/types/app/pages/search/\$types.d.ts"
+fi
 KIT
       chmod 755 node_modules/@sveltejs/kit/cli
       ln -sf ../@sveltejs/kit/cli node_modules/.bin/svelte-kit
@@ -450,6 +454,14 @@ fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
         .status
         .success());
     assert!(ambient.is_file());
+    let declarations = worktree.join(".svelte-kit/types/app/pages/search/$types.d.ts");
+    fs::remove_file(&declarations)?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    f.ok(&["prepare", "../kit"])?;
+    assert!(declarations.is_file());
     fs::remove_file(&tsconfig)?;
     assert_eq!(
         f.ok(&["status", "../kit"])?[0]["environment_readiness"],

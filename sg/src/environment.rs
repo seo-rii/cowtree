@@ -469,6 +469,41 @@ fn kit_tsconfig(cwd: &Path) -> Result<PathBuf> {
     Ok(outputs.pop().unwrap())
 }
 
+// Kit writes per-route declarations into outDir/types. A custom outDir may
+// also contain private data, so observe just the generated names and keep
+// cleanup ownership separate. Walk actual directories without following links.
+fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
+    let tsconfig = kit.join(kit_tsconfig(&project.join(kit))?);
+    let out = tsconfig.parent().context("missing Kit output directory")?;
+    let mut files = vec![out.join("ambient.d.ts")];
+    if project.join(out).join("non-ambient.d.ts").try_exists()? {
+        files.push(out.join("non-ambient.d.ts"));
+    }
+    let types = out.join("types");
+    match project.join(&types).symlink_metadata() {
+        Ok(meta) => {
+            ensure!(meta.is_dir(), "unexpected Kit types directory");
+            let mut dirs = vec![types];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(project.join(&dir))? {
+                    let entry = entry?;
+                    let rel = dir.join(entry.file_name());
+                    if entry.file_type()?.is_dir() {
+                        dirs.push(rel);
+                    } else if entry.file_name() == "$types.d.ts" {
+                        files.push(rel);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    files.push(tsconfig);
+    files.sort();
+    Ok(files)
+}
+
 pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let receipt = receipt(common_dir, project)?;
     let lease = crate::journal::lock(&receipt.with_extension("lock"))?;
@@ -549,7 +584,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
             .arg(receipt.parent().unwrap().join("cowtree-bun-cache"));
         install(command, "workspace-local frozen install", &lease, None)?;
     }
-    let mut kit_files = Vec::new();
+    let mut kit_files = std::collections::BTreeSet::new();
     for kit in &input.kits {
         let cwd = project.join(kit);
         let local = cwd.join("node_modules/.bin/svelte-kit");
@@ -584,13 +619,23 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         let mut command = Command::new(exe);
         command.current_dir(&cwd).arg("sync");
         run(command, "svelte-kit sync", &[&lease])?;
-        let tsconfig = kit.join(kit_tsconfig(&cwd)?);
-        let out = tsconfig.parent().context("missing Kit output directory")?;
-        kit_files.push(out.join("ambient.d.ts"));
-        if project.join(out).join("non-ambient.d.ts").try_exists()? {
-            kit_files.push(out.join("non-ambient.d.ts"));
+        kit_files.extend(kit_required_files(project, kit)?);
+    }
+    // With unchanged inputs, a successful incremental sync must restore the
+    // declarations it previously produced before replacing their receipt.
+    if previous["key"] == input.readiness_key {
+        if let Some(files) = previous["required_files"].as_array() {
+            for file in files {
+                let rel = tree::relative(Path::new(
+                    file.as_str().context("invalid Kit file receipt")?,
+                ))?;
+                ensure!(
+                    kit_files.contains(rel),
+                    "Kit sync did not restore {}",
+                    rel.display()
+                );
+            }
         }
-        kit_files.push(tsconfig);
     }
     for rel in &kit_files {
         tree::real_parents(project, rel)?;

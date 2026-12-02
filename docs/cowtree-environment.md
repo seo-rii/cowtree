@@ -30,7 +30,8 @@ at the same path cannot supply the earlier grant. Supply the explicit
 
 The adapter installs with `bun install --frozen-lockfile --backend copyfile`.
 It runs the installed `@sveltejs/kit` executable with `sync` in each package
-that depends on Kit, and verifies its generated tsconfig and ambient declarations. Bundle outputs,
+that depends on Kit, and verifies its generated tsconfig, ambient declarations and per-route
+`$types.d.ts` files. Bundle outputs,
 route types and local configuration stay in the destination. The adapter
 records the generated tsconfig at the configured Kit output path. Referencing
 it from a package tsconfig or jsconfig resolves ambiguity if several old

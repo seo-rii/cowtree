@@ -122,7 +122,12 @@ def exercise(binary, root, custom_out_dir=False):
         shop.write_text("<h1>Shop</h1>")
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         run(binary, "prepare", target)
-        assert (target / "custom-kit/types" / routes / "shop/$types.d.ts").is_file()
+        shop_types = target / "custom-kit/types" / routes / "shop/$types.d.ts"
+        assert shop_types.is_file()
+        shop_types.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        run(binary, "prepare", target)
+        assert shop_types.is_file()
         matcher = target / "src/params/count.ts"
         matcher.unlink()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
