@@ -541,6 +541,53 @@ fn attached_worktree_keeps_its_private_commit_reachable_through_gc() {
 }
 
 #[test]
+fn reflog_only_detached_commits_keep_the_ephemeral_registration() {
+    for only_old_oid in [false, true] {
+        let root = fixture();
+        let repo = root.0.join("repo");
+        git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        let w = report(&root, &["add", "--ephemeral", "-b", "topic", "../wt"]);
+        let wt = root.0.join("wt");
+        git(&wt, &["switch", "--detach"]);
+        git(&wt, &["commit", "--allow-empty", "-qm", "detached work"]);
+        let oid = String::from_utf8(git(&wt, &["rev-parse", "HEAD"]).stdout).unwrap();
+        let oid = oid.trim();
+        git(&wt, &["switch", "topic"]);
+        if only_old_oid {
+            // Remove the entry recording the commit as a new OID. The next
+            // entry still protects its old OID, which reflog show omits.
+            git(&wt, &["reflog", "delete", "HEAD@{1}"]);
+            let shown = git(&wt, &["reflog", "show", "--format=%H", "HEAD"]);
+            assert!(!String::from_utf8(shown.stdout)
+                .unwrap()
+                .lines()
+                .any(|s| s == oid));
+        }
+        let gc = report(&root, &["gc"]);
+        assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
+        assert!(gc["kept"][0]["reason"].as_str().unwrap().contains(oid));
+        refused(&root, &["remove", "../wt"], "worktree reflog");
+        let preview = git(&repo, &["prune", "--dry-run", "--expire=now"]);
+        assert!(!String::from_utf8(preview.stdout).unwrap().contains(oid));
+
+        if only_old_oid {
+            // Surviving shared reflogs retain their old commits even when
+            // no branch tip reaches them.
+            git(&repo, &["branch", "shared-log", oid]);
+            git(&repo, &["update-ref", "refs/heads/shared-log", "HEAD"]);
+        } else {
+            git(&repo, &["tag", "saved", oid]);
+        }
+        assert_eq!(
+            report(&root, &["gc"])["retired"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        let preview = git(&repo, &["prune", "--dry-run", "--expire=now"]);
+        assert!(!String::from_utf8(preview.stdout).unwrap().contains(oid));
+    }
+}
+
+#[test]
 fn private_annotated_tag_needs_its_tag_object_preserved() {
     let root = fixture();
     let repo = root.0.join("repo");

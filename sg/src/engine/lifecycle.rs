@@ -498,6 +498,50 @@ fn check_protected_refs(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             String::from_utf8_lossy(name)
         );
     }
+    check_reflog(c, w)
+}
+
+// Reflog entries protect both the old and new OID. Let Git enumerate the
+// entries for this registration, including reftable, then subtract the refs
+// and reflogs of the common repository. Its HEAD and private logs survive
+// retirement. Other linked worktrees can be retired concurrently, so their
+// private history cannot supply that protection.
+fn check_reflog(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    use std::process::Stdio;
+
+    let mut roots = c
+        .at(&w.git_admin_dir)
+        .args([
+            "--no-replace-objects",
+            "rev-list",
+            "--single-worktree",
+            "--reflog",
+            "--no-walk=unsorted",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let lost = output(
+        c.at(&c.common_dir)
+            .args([
+                "--no-replace-objects",
+                "rev-list",
+                "--single-worktree",
+                "--max-count=1",
+                "--not",
+                "--all",
+                "--reflog",
+                "--stdin",
+            ])
+            .stdin(roots.stdout.take().context("missing reflog pipe")?),
+    );
+    let status = roots.wait()?;
+    let lost = lost?;
+    success(status).context("inspect worktree reflog")?;
+    ensure!(
+        lost.is_empty(),
+        "worktree reflog protects commit {}; preserve it on a shared branch or tag before removal",
+        String::from_utf8_lossy(&lost).trim_end()
+    );
     Ok(())
 }
 
