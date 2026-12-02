@@ -471,3 +471,24 @@ fn creation_on_an_unborn_head_matches_the_installed_gits_inference() {
     ok(f.cmd(env!("CARGO_BIN_EXE_cowtree"))
         .args(["status", "../existing"]));
 }
+
+#[test]
+fn a_disabled_hook_directory_allows_native_and_managed_registration() {
+    let f = Fixture::new();
+    f.configure();
+    let sub = f.repo.join("launch");
+    fs::create_dir(&sub).unwrap();
+    f.git(["config", "core.hooksPath", "/dev/null"]);
+    let file = f.repo.join(".git/hooks/post-checkout");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"#!/bin/sh\nexit 51\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    for (n, mut git) in [f.cmd(&f.original), f.shim()].into_iter().enumerate() {
+        let path = f.root.join(format!("disabled-{n}"));
+        ok(git
+            .current_dir(&sub)
+            .args(["worktree", "add", "--detach"])
+            .arg(&path));
+        assert_eq!(fs::read(path.join("tracked")).unwrap(), b"first\n");
+    }
+}

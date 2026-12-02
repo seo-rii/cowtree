@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Execute each configured hook in Git's order followed by the hook file.
@@ -74,17 +74,15 @@ pub(crate) fn run(git: &GitRunner, invoking: &Path, destination: &Path, head: &s
             );
         }
     }
+    // The absolute format tries to canonicalize every parent. Git permits
+    // core.hooksPath=/dev/null to disable hook files, so keep Git's spelling
+    // and resolve it against the directory from which rev-parse ran.
     let path = git
         .command(invoking)
-        .args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "hooks/post-checkout",
-        ])
+        .args(["rev-parse", "--git-path", "hooks/post-checkout"])
         .output()?;
     ensure!(path.status.success(), "cannot locate post-checkout hook");
-    let file = PathBuf::from(OsStr::from_bytes(
+    let file = invoking.join(OsStr::from_bytes(
         path.stdout
             .strip_suffix(b"\n")
             .context("invalid Git hook path")?,
