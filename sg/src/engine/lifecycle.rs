@@ -88,7 +88,8 @@ pub(crate) fn recover_entry_at(c: &GitContext, admin: &Path) -> Result<()> {
 }
 
 pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
-    if store(c).join("retained").is_dir() {
+    let retained = store(c).join("retained");
+    if retained.is_dir() && !retained.join("gitfiles-v1").is_file() {
         let _lock = repo_lock(c)?;
         migrate_retained(c)?;
     }
@@ -603,14 +604,10 @@ pub(super) fn migrate_retained(c: &GitContext) -> Result<()> {
     if !root.is_dir() || marker.is_file() {
         return Ok(());
     }
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(id) = name.to_str() else { continue };
-        if journal::checked_uuid(id).is_err() || !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let w = allocation_by_id(c, id)?;
+    ensure!(root.canonicalize()? == root, "retained archive store moved");
+    // Only a recorded retirement owns an archive. A user may also keep
+    // unrelated directories or copies of individual registrations here.
+    for w in allocation_history(c)? {
         if w.lifecycle != "removed" {
             continue;
         }

@@ -804,12 +804,19 @@ fn repair_and_allocation_guard_legacy_archives_once() {
         let link = fs::read(wt.join(".git")).unwrap();
         let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
         fs::write(archived.join(".git"), &link).unwrap();
+        let unrelated = root
+            .0
+            .join("repo/.git/cowtree/retained")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("notes"), "keep").unwrap();
         if repair {
             report(&root, &["repair"]);
         }
         report(&root, &["add", "-b", "next", "../wt"]);
         assert_retained_git_is_inert(&root, &archived);
         assert!(fs::read(archived.join(".git")).unwrap().ends_with(&link));
+        assert_eq!(fs::read(unrelated.join("notes")).unwrap(), b"keep");
         report(&root, &["repair"]);
     }
 }
