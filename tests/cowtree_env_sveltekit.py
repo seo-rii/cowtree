@@ -62,7 +62,7 @@ def exercise(binary, root, custom_out_dir=False):
         files[routes + "/+page.svelte"] = files.pop("src/routes/+page.svelte")
         files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages",params:"app/matchers"}}};'
         files["tsconfig.json"] = files["tsconfig.json"].replace(".svelte-kit", "custom-kit")
-        files[".gitignore"] += "custom-kit\n"
+        files[".gitignore"] += "custom-kit\n.env.*.local\n"
         files["app/matchers/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
         files[routes + "/[n=count]/+page.svelte"] = "<p>Number</p>"
         files[routes + "/[n=count]/+page.ts"] = (
@@ -160,6 +160,29 @@ def exercise(binary, root, custom_out_dir=False):
         assert proxy.is_file()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "ready"
         run(tsc, "--noEmit", cwd=target)
+        # Layout 3 recorded $types.d.ts but omitted its load proxy.
+        admin = Path(run("git", "rev-parse", "--absolute-git-dir", cwd=target).strip())
+        receipt = admin / "cowtree-environment.json"
+        def legacy_receipt():
+            saved = json.loads(receipt.read_text())
+            saved["layout"] = 3
+            saved["required_files"].remove(str(proxy.relative_to(target)))
+            receipt.write_text(json.dumps(saved))
+        legacy_receipt()
+        run(binary, "prepare", target)
+        assert json.loads(receipt.read_text())["layout"] == 4
+        for layout in (3, 4):
+            if layout == 3:
+                legacy_receipt()
+            proxy.unlink()
+            (target / "custom-kit/types/route_meta_data.json").unlink()
+            user_file.write_text("// preserve across repair")
+            protect = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+            assert protect.returncode and b"proxy+notes.ts" in protect.stderr
+            assert user_file.read_text() == "// preserve across repair" and not proxy.exists()
+            user_file.unlink()
+            run(binary, "prepare", target)
+            assert proxy.is_file() and json.loads(receipt.read_text())["layout"] == 4
         matcher = target / "app/matchers/count.ts"
         matcher.unlink()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"

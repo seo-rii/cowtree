@@ -539,9 +539,128 @@ fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-// Kit's incremental cache can suppress regeneration when just one file in
-// a route's output directory vanished. Set aside its generated metadata for
-// this sync; restore it if Kit exits without publishing a replacement.
+// A missing Kit route cache, or a forced type rebuild, allows Kit to
+// remove siblings of the generated files. Check its previous output before
+// Bun lifecycle scripts as well as before our explicit sync.
+fn kit_rebuild_metadata(project: &Path, kit: &Path, previous: &Value) -> Result<Option<PathBuf>> {
+    let Some(saved) = previous["required_files"].as_array() else {
+        return Ok(None);
+    };
+    let known = saved
+        .iter()
+        .filter_map(Value::as_str)
+        .map(Path::new)
+        .collect::<std::collections::BTreeSet<_>>();
+    let config = match kit_tsconfig(&project.join(kit)) {
+        Ok(config) => kit.join(config),
+        Err(_) => {
+            // A missing generated tsconfig/ambient file makes live detection
+            // impossible. Use the last output recorded for this package.
+            let mut configs = known.iter().copied().filter(|p| {
+                p.ends_with("tsconfig.json")
+                    && p.parent().and_then(Path::parent).is_some_and(|base| {
+                        base.ancestors()
+                            .find(|a| project.join(a).join("package.json").is_file())
+                            == Some(kit)
+                    })
+            });
+            let Some(config) = configs.next() else {
+                return Ok(None);
+            };
+            ensure!(
+                configs.next().is_none(),
+                "ambiguous previous Kit output for {}",
+                kit.display()
+            );
+            config.to_owned()
+        }
+    };
+    if !known.contains(config.as_path()) {
+        return Ok(None);
+    }
+    let types = config.parent().unwrap().join("types");
+    let mut parent = project.to_owned();
+    for part in tree::relative(&types)?.components() {
+        parent.push(part);
+        match parent.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir(),
+                "unexpected Kit directory {}",
+                parent.display()
+            ),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let cache = types.join("route_meta_data.json");
+    let has_cache = match project.join(&cache).symlink_metadata() {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "unexpected Kit route metadata symlink");
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let incomplete = known.iter().any(|path| {
+        path.starts_with(&types)
+            && !project
+                .join(path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+    });
+    if has_cache
+        && !incomplete
+        && (previous["layout"] == 4 || kit_required_files(project, kit).is_ok())
+    {
+        return Ok(None);
+    }
+    let mut dirs = vec![types];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(project.join(&dir))? {
+            let entry = entry?;
+            let rel = dir.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(rel);
+                continue;
+            }
+            let mut recorded = rel == cache || known.contains(rel.as_path());
+            if !recorded && previous["layout"] == 3 && kind.is_file() {
+                // Older receipts recorded the declaration but omitted its
+                // imported proxies. Recognize only its actual typed imports.
+                let declaration = dir.join("$types.d.ts");
+                let stem = rel.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                if known.contains(declaration.as_path())
+                    && project
+                        .join(&declaration)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                    && matches!(
+                        stem,
+                        "proxy+page" | "proxy+layout" | "proxy+page.server" | "proxy+layout.server"
+                    )
+                    && matches!(
+                        rel.extension().and_then(|s| s.to_str()),
+                        Some("ts" | "tsx" | "js" | "jsx")
+                    )
+                {
+                    recorded = fs::read_to_string(project.join(declaration))?
+                        .contains(&format!("import('./{stem}.js')"));
+                }
+            }
+            ensure!(kind.is_file() && recorded,
+                "Kit type regeneration could remove {}; preserve it outside the generated types directory before preparing", rel.display());
+        }
+    }
+    if !has_cache {
+        return Ok(None);
+    }
+    let path = project.join(cache);
+    serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&fs::read(&path)?)
+        .context("unrecognized Kit route metadata; preserved")?;
+    Ok(Some(path))
+}
+
 fn sync_kit(
     project: &Path,
     kit: &Path,
@@ -549,66 +668,17 @@ fn sync_kit(
     command: Command,
     lease: &File,
 ) -> Result<()> {
-    let mut backup = None;
-    if let (Some(saved), Ok(config)) = (
-        previous["required_files"].as_array(),
-        kit_tsconfig(&project.join(kit)),
-    ) {
-        let config = kit.join(config);
-        let types = config.parent().unwrap().join("types");
-        let known = saved.iter().filter_map(Value::as_str).map(Path::new);
-        if known.clone().any(|path| path == config)
-            && ((previous["layout"] != 4 && kit_required_files(project, kit).is_err())
-                || known.clone().filter(|p| p.starts_with(&types)).any(|p| {
-                    !project
-                        .join(p)
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_file())
-                }))
-        {
-            let path = types.join("route_meta_data.json");
-            tree::real_parents(project, &config)?;
-            if project
-                .join(&types)
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir())
-                && project.join(&path).try_exists()?
-            {
-                tree::real_parents(project, &path)?;
-                // A full Kit regeneration removes extra files under its route
-                // directories. A missing receipt entry never grants permission
-                // to discard an unrecognized file left there by a user.
-                let mut dirs = vec![types.clone()];
-                while let Some(dir) = dirs.pop() {
-                    for entry in fs::read_dir(project.join(&dir))? {
-                        let entry = entry?;
-                        let rel = dir.join(entry.file_name());
-                        if entry.file_type()?.is_dir() {
-                            dirs.push(rel);
-                        } else {
-                            ensure!(entry.file_type()?.is_file() && (rel == path || known.clone().any(|p| p == rel)),
-                                "Kit type regeneration could remove {}; preserve it outside the generated types directory before preparing", rel.display());
-                        }
-                    }
-                }
-                let path = project.join(path);
-                ensure!(
-                    path.symlink_metadata()?.is_file(),
-                    "unexpected Kit route metadata symlink"
-                );
-                serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&fs::read(&path)?)
-                    .context("unrecognized Kit route metadata; preserved")?;
-                let stage = Temporary::create(&project.join(config.parent().unwrap()))?;
-                fs::rename(&path, stage.0.join("metadata"))?;
-                backup = Some((path, stage));
-            }
-        }
-    }
+    let Some(path) = kit_rebuild_metadata(project, kit, previous)? else {
+        return run(command, "svelte-kit sync", &[lease]);
+    };
+    let stage = Temporary::create(path.parent().unwrap().parent().unwrap())?;
+    fs::rename(&path, stage.0.join("metadata"))?;
     let result = run(command, "svelte-kit sync", &[lease]);
-    if let Some((path, stage)) = backup {
-        if !path.try_exists()? {
-            fs::rename(stage.0.join("metadata"), path)?;
-        }
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        fs::rename(stage.0.join("metadata"), path)?;
     }
     result
 }
@@ -631,6 +701,9 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     }
     let input = authorized(common_dir, project)?;
     let previous = read_receipt(&receipt)?;
+    for kit in &input.kits {
+        kit_rebuild_metadata(project, kit, &previous)?;
+    }
     let outputs: Vec<_> = input
         .modules
         .iter()
