@@ -47,7 +47,17 @@ installs a systemd user timer that invokes the same command after login.
 Mounts must be visible in the requesting shell's mount namespace. A service
 in a different namespace reports the conflict and preserves the layers.
 From the main checkout, status reports an unmounted ready overlay as
-`offline`. Running repair or run inside its guarded directory resolves the
+offline. For a missing linked checkout or admin directory, status reports
+`registration_missing`. If another registration occupies the path, it
+reports `registration_changed`. An inaccessible parent is reported as
+`registration_unavailable` on that workspace. These observations keep the recorded
+workspace identity and report Git readiness as `unavailable`.
+After an external Git removal, repair marks an ordinary checkout or clone
+`externally_removed` when its path and admin entry are both absent and
+Git lists no worktree there. The journal and manifest retain its UUID.
+If either entry survives, repair keeps the record for inspection.
+
+For an offline overlay, running repair or run inside its guarded directory resolves the
 workspace through the user repository index and remounts it. A repository
 leaves this index after creation is disabled and its last managed workspace
 is ejected or retired. `doctor --deep` verifies source seals and checks a
@@ -64,11 +74,18 @@ registered workspace and its environment outputs.
 
 A clean `remove` retires the Git registration. The implementation preserves
 the directory and its admin metadata across the final check to protect saves
-from external writers. The report names the retained paths. For overlays,
+from external writers. The report names the retained paths. An archived
+checkout keeps its Git pointer under a guard so Git commands cannot use a
+later allocation’s index. Repair and the next managed allocation migrate
+verified pointers in archives created by earlier versions. For overlays,
 the separate upper and recovery pin are retained as well. This can cost
 disk space after removal. Inspect retained data before reclaiming it.
 Cowtree keeps a worktree during an active Git index operation and when its
-only protecting ref belongs to the worktree itself. For tracked files marked assume-unchanged or skip-worktree, cowtree
+only protecting ref belongs to the worktree itself. This includes commits
+saved in private refs after switching back to a branch. Preserve these
+commits on a shared branch or tag before removing the worktree. A private
+ref pointing to a tag object, tree, or blob can be preserved by copying the
+ref to a shared tag. For tracked files marked assume-unchanged or skip-worktree, cowtree
 checks the working bytes through a private Git index before retirement.
 Edits in those files prevent removal. Repair restores a missing
 manager lock and reports a conflicting native user lock.

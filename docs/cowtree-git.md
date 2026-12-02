@@ -36,7 +36,7 @@ original.
 
 | Command | Behavior |
 | --- | --- |
-| `git worktree add PATH [REF]` | Uses Git to infer the branch and register the final destination. |
+| `git worktree add PATH [REF]` | Uses Git to infer the branch and register the final destination. An add using an unborn HEAD as its default start is delegated to native Git and follows that Git version’s orphan-branch behavior. |
 | `git worktree add -b BRANCH PATH [REF]`, `git worktree add --detach PATH [REF]` | Uses Git registration, managed materialization, and the repository's readiness level. A `--` before a leading-dash path is supported. |
 | `git worktree add --no-checkout ...`, `-B`, forced add, other creation options | Invokes native Git with the original arguments. These worktrees remain unmanaged. |
 | `git worktree list --porcelain -z` | Returns native Git output, including the Git lock held by a managed worktree. |
@@ -53,7 +53,10 @@ for the workspace ID, readiness and backend.
 Checkout hooks are discovered from the invoking checkout and run in the new
 worktree. Hook children can invoke Git in another repository with `git -C`.
 The linked worktree records `ORIG_HEAD` before hooks run. Cowtree uses the
-native checkout for active object replacements. Automatic backend selection
+native checkout for active object replacements, index-change hooks, and
+relative hook directories whose contents depend on the target checkout.
+The real destination index triggers the Git hook. Source builders isolate
+their temporary indexes from hook execution. Automatic backend selection
 also checks that overlay can represent the requested path and tracked names.
 
 Repeated `-C`, `-c` and `--config-env` global options are supported. Repository
@@ -66,6 +69,11 @@ argument bytes, caller's working directory, environment, file descriptors and
 Git exit status. Aliases, libgit2 and absolute calls to the system Git are
 outside the interception contract. Deactivating creation with `cowtree disable`
 keeps the lifecycle checks on already managed worktrees.
+
+For lock, unlock and remove, Git first checks for a unique suffix of a
+registered path using the operand as spelled. If the suffix is missing or
+ambiguous it resolves the operand from the invoking directory. The shim uses
+this order when a local symlink and a worktree name overlap.
 
 Git's branch inference and unique suffix syntax for worktree arguments are
 documented in the [Git worktree manual](https://git-scm.com/docs/git-worktree).

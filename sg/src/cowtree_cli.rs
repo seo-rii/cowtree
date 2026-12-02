@@ -472,7 +472,8 @@ fn execute() -> Result<i32> {
                     if cli.json {
                         serde_json::to_value(w)?
                     } else {
-                        json!(w.path.display().to_string())
+                        crate::commands::worktree::print_path(&w.path)?;
+                        return Ok(0);
                     }
                 }
                 Action::Run { path, command } => return engine::run(&c, &path, &command),

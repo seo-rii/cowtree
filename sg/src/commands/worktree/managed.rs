@@ -51,18 +51,27 @@ pub(super) fn add(
         path,
         level: engine::default_level(&ctx)?,
     };
-    let mut w = engine::apply_create(engine::plan_create(&ctx, request)?, &())?;
+    let plan = engine::plan_create(&ctx, request)?;
+    // The provider contract requires JSON string paths. Check the resolved
+    // destination before allocating a branch or registering the worktree.
+    let json_path = if json_output {
+        Some(plan.destination.to_str().context(
+            "simgit provider JSON requires a UTF-8 path; cowtree add --json supports Unix path bytes",
+        )?.to_owned())
+    } else {
+        None
+    };
+    let mut w = engine::apply_create(plan, &())?;
     if args.ephemeral {
         w = engine::mark_ephemeral(&ctx, &w)?;
     }
-    if json_output {
-        let path = w.path.display().to_string();
+    if let Some(path) = json_path {
         emit(
             &serde_json::json!({"path":path, "worktree":path,"branch":args.branch, "base":w.head_at_creation,
             "ephemeral":w.ephemeral,"mode":w.backend, "cleanup_token":format!("cowtree:{}:{}",w.workspace_id,w.generation)}),
         );
     } else {
-        println!("{}", w.path.display());
+        super::print_path(&w.path)?;
     }
     Ok(())
 }
@@ -111,6 +120,12 @@ pub(super) fn remove(
     json_output: bool,
 ) -> Result<()> {
     ensure!(!args.discard_dirty && !args.commit && !args.delete_branch,"eject the managed workspace before committing, discarding or deleting branches with simgit remove");
+    if json_output {
+        ensure!(
+            target.to_str().is_some(),
+            "simgit provider JSON requires a UTF-8 path; use plain remove or cowtree remove --json"
+        );
+    }
     let report = engine::remove(
         ctx,
         target,
@@ -124,10 +139,10 @@ pub(super) fn remove(
     );
     if json_output {
         emit(
-            &serde_json::json!({"removed":target.display().to_string(),"already_absent":false,"branch_deleted":false,"committed":false,"commit":null}),
+            &serde_json::json!({"removed":target,"already_absent":false,"branch_deleted":false,"committed":false,"commit":null}),
         );
     } else {
-        println!("{}", target.display());
+        super::print_path(target)?;
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -80,7 +80,16 @@ pub(super) fn exe(name: &str) -> Result<PathBuf> {
             p.is_absolute() && Some(p.as_os_str()) != env::var_os("COWTREE_BUN_BIN").as_deref()
         })
         .map(|p| p.join(name))
-        .filter(|p| p.is_file())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let Ok(name) = CString::new(p.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: the path is NUL-terminated and valid through this call.
+            unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+        })
         .find_map(|p| p.canonicalize().ok())
         .with_context(|| format!("cannot locate {name} on an absolute PATH entry"))
 }
@@ -104,7 +113,7 @@ fn hash(bytes: &[u8]) -> String {
 // parse its existing bytes without making a path or module specifier from them.
 fn runtime(bun: &Path, text_lock: Option<&[u8]>) -> Result<Value> {
     const PROBE: &str = r#"console.log(JSON.stringify({versions:process.versions,
-        arch:process.arch, os:process.platform,
+        arch:process.arch, os:process.platform, umask:process.umask(),
         libc:process.report.getReport().header.glibcVersionRuntime ?? "musl/unknown"}))"#;
     let out = Command::new(bun)
         .env_clear()
@@ -179,6 +188,17 @@ fn has_config(path: &Path) -> Result<bool> {
 }
 
 pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
+    load_with_local_configs(common, project, &BTreeMap::new())
+}
+
+// Prior to copying any local file, authorize the effective checkout as it
+// will look after publication. Only explicitly granted resolver configs may
+// fill missing inputs. The post-copy pass reads the actual workspace again.
+pub(super) fn load_with_local_configs(
+    common: &Path,
+    project: &Path,
+    pending: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<Inputs> {
     let project = project.canonicalize()?;
     let repo: Value = serde_json::from_slice(&fs::read(common.join("cowtree/repo.json"))?)?;
     let id = repo["repo_id"]
@@ -286,7 +306,7 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
         if !args.is_empty() {
             let mut cmd = crate::git_runner::command(&project)?;
             let out = cmd
-                .args(["ls-files", "-co", "--exclude-standard", "-z", "--"])
+                .args(["ls-files", "-co", "--exclude=node_modules/", "-z", "--"])
                 .args(&args)
                 .output()?;
             ensure!(
@@ -501,6 +521,9 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
                 tree::field(&mut grant, &bytes);
             }
             configs.push(project.join(rel));
+        } else if let Some(bytes) = pending.get(rel) {
+            tree::field(&mut grant, name.as_bytes());
+            tree::field(&mut grant, bytes);
         }
     }
     for path in configs {
@@ -554,38 +577,47 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
     if !kits.is_empty() {
         // SvelteKit's generated types depend on the checked-out route layout.
         // Keep checkout identity out of the reusable dependency snapshot key.
-        for args in [
-            vec!["rev-parse", "--verify", "HEAD"],
-            vec![
+        let head = crate::git_runner::command(&project)?
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()?;
+        ensure!(head.status.success(), "cannot resolve SvelteKit checkout");
+        tree::field(&mut ready, &head.stdout);
+        // Route entry files use Kit's +name convention in *any* configured
+        // routes directory. This also covers custom page extensions without
+        // evaluating the project's JS configuration during a status query.
+        let mut paths = vec![":(glob)**/+*".to_owned()];
+        for kit in &kits {
+            for dir in ["src/routes", "src/params"] {
+                paths.push(format!(":(glob){}/**", kit.join(dir).display()));
+            }
+        }
+        let diff = crate::git_runner::command(&project)?
+            .args([
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--binary",
                 "HEAD",
                 "--",
-                ":(glob)**/src/routes/**",
-                ":(glob)**/src/params/**",
-            ],
-        ] {
-            let out = crate::git_runner::command(&project)?.args(args).output()?;
-            ensure!(
-                out.status.success(),
-                "cannot inspect SvelteKit checkout inputs"
-            );
-            tree::field(&mut ready, &out.stdout);
-        }
-        for rel in files(
-            &project,
-            &[
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ":(glob)**/src/routes/**",
-                ":(glob)**/src/params/**",
-            ],
-        )? {
+            ])
+            .args(&paths)
+            .output()?;
+        ensure!(
+            diff.status.success(),
+            "cannot inspect SvelteKit checkout inputs"
+        );
+        tree::field(&mut ready, &diff.stdout);
+        let mut args = vec![
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--exclude=node_modules/",
+            "--exclude=.svelte-kit/",
+            "-z",
+            "--",
+        ];
+        args.extend(paths.iter().map(String::as_str));
+        for rel in files(&project, &args)? {
             tree::field(&mut ready, rel.as_os_str().as_bytes());
             tree::field(&mut ready, &safe_read(&project, &rel)?);
         }

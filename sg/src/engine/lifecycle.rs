@@ -88,6 +88,11 @@ pub(crate) fn recover_entry_at(c: &GitContext, admin: &Path) -> Result<()> {
 }
 
 pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
+    let retained = store(c).join("retained");
+    if retained.is_dir() && !retained.join("gitfiles-v1").is_file() {
+        let _lock = repo_lock(c)?;
+        migrate_retained(c)?;
+    }
     let mut reports = vec![];
     let mut unresolved = vec![];
     for mut w in workspaces(c)? {
@@ -103,7 +108,11 @@ pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
         w = require(c, &w.path)?;
         let result = (|| -> Result<()> {
             match w.lifecycle.as_str() {
-                "ready" | "environment_failed" | "hook_failed" => health(c, &w)?,
+                "ready" | "environment_failed" | "hook_failed" => {
+                    if !record_external_removal(c, &mut w)? {
+                        health(c, &w)?;
+                    }
+                }
                 "prepared"
                 | "registration_uncertain"
                 | "git_registered"
@@ -335,7 +344,7 @@ fn check_tracked(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
         flagged.push(0);
     }
     let mut status = c.at(&w.path);
-    status.args([
+    status.args(crate::git_runner::PRIVATE_INDEX_CONFIG).args([
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
@@ -362,6 +371,7 @@ fn check_tracked(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
         fs::copy(w.git_admin_dir.join("index"), &scratch)?;
         let mut update = c
             .at(&w.path)
+            .args(crate::git_runner::PRIVATE_INDEX_CONFIG)
             .args([
                 "-c",
                 "core.ignoreStat=false",
@@ -424,8 +434,29 @@ fn check_removable(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             );
         }
     }
+    check_protected_refs(c, w)
+}
+
+// The live admin dir remains usable after its working directory is archived.
+// Check again immediately before taking the registration out of Git's ref store.
+fn check_protected_refs(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    const PRIVATE: [&str; 3] = ["refs/worktree/", "refs/bisect/", "refs/rewritten/"];
+    let shared = |filter: &str| -> Result<bool> {
+        let refs = output(c.at(&c.common_dir).args([
+            "--no-replace-objects",
+            "for-each-ref",
+            filter,
+            "--format=%(refname)",
+        ]))?;
+        Ok(refs.split(|&b| b == b'\n').any(|name| {
+            !name.is_empty()
+                && !PRIVATE
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix.as_bytes()))
+        }))
+    };
     let branch = c
-        .at(&w.path)
+        .at(&w.git_admin_dir)
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()?;
     ensure!(
@@ -433,34 +464,163 @@ fn check_removable(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
         "cannot identify HEAD"
     );
     if !branch.stdout.starts_with(b"refs/heads/") {
-        let refs = output(c.at(&c.common_dir).args([
-            "--no-replace-objects",
-            "for-each-ref",
-            &format!("--contains={}", oid(c, &w.path)?),
-            "--format=%(refname)",
-        ]))?;
-        let private = [
-            b"refs/worktree/".as_slice(),
-            b"refs/bisect/",
-            b"refs/rewritten/",
-        ];
         ensure!(
-            refs.split(|&b| b == b'\n')
-                .any(|name| !name.is_empty()
-                    && !private.iter().any(|prefix| name.starts_with(prefix))),
+            shared(&format!("--contains={}", oid(c, &w.git_admin_dir)?))?,
             "detached HEAD has no containing shared ref; preserve it before removal"
+        );
+    }
+    // Ask Git for this workspace's actual refs, including reftable. A
+    // symbolic HEAD on a shared branch says nothing about these objects.
+    let private = output(
+        c.at(&w.git_admin_dir)
+            .args([
+                "--no-replace-objects",
+                "for-each-ref",
+                "--format=%(objecttype) %(objectname) %(refname)",
+            ])
+            .args(PRIVATE),
+    )?;
+    for row in private.split(|&b| b == b'\n').filter(|row| !row.is_empty()) {
+        let mut fields = row.splitn(3, |&b| b == b' ');
+        let kind = fields.next().unwrap();
+        let oid = std::str::from_utf8(fields.next().context("missing private ref object")?)?;
+        let name = fields.next().context("missing private ref name")?;
+        // An annotated tag carries its own object; a branch reaching its
+        // peeled commit alone would not preserve the annotation.
+        let filter = if kind == b"commit" {
+            "--contains"
+        } else {
+            "--points-at"
+        };
+        ensure!(
+            shared(&format!("{filter}={oid}"))?,
+            "worktree-private ref {} has no protecting shared ref; preserve {oid} before removal",
+            String::from_utf8_lossy(name)
         );
     }
     Ok(())
 }
 
-fn archive(c: &GitContext, w: &WorkspaceHandle) -> Result<(PathBuf, PathBuf)> {
+fn archive_paths(c: &GitContext, w: &WorkspaceHandle) -> Result<(PathBuf, PathBuf)> {
     let parent = w.path.parent().context("workspace has no parent")?;
     let files = parent.join(format!(".cowtree-retained-{}", w.workspace_id));
     let admin = store(c)
         .join("retained")
         .join(&w.workspace_id)
         .join("registration");
+    Ok((files, admin))
+}
+
+// Git rejects a malformed gitfile before considering enclosing repositories.
+// Keep the original pointer bytes as evidence for manual recovery.
+fn guard_gitfile(w: &WorkspaceHandle, directory: &Path, logical_root: &Path) -> Result<bool> {
+    if !directory.try_exists()? || directory.canonicalize()? != directory {
+        return Ok(false);
+    }
+    let file = directory.join(".git");
+    match file.symlink_metadata() {
+        Ok(m) if !m.is_file() => return Ok(false),
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    let bytes = fs::read(&file)?;
+    let mut guard = format!("# Retired cowtree {}\n", w.workspace_id).into_bytes();
+    if bytes.starts_with(&guard) {
+        return Ok(true);
+    }
+    let Some(link) = bytes.strip_prefix(b"gitdir: ") else {
+        return Ok(false);
+    };
+    let target = Path::new(OsStr::from_bytes(link.strip_suffix(b"\n").unwrap_or(link)));
+    if target.as_os_str().is_empty()
+        || worktree::resolved_target(&logical_root.join(target))? != w.git_admin_dir
+    {
+        return Ok(false);
+    }
+    guard.extend_from_slice(&bytes);
+    journal::write(&file, &guard)?;
+    Ok(true)
+}
+
+fn guard_archive(
+    c: &GitContext,
+    w: &WorkspaceHandle,
+    files: &Path,
+    admin: &Path,
+    legacy: bool,
+) -> Result<()> {
+    ensure!(
+        admin.canonicalize()? == admin
+            && fs::read(admin.join("cowtree-id"))? == w.workspace_id.as_bytes()
+            && fs::read_to_string(admin.join("locked"))?.trim_end() == reason(w),
+        "retained registration owner changed"
+    );
+    // Older archives may have been replaced by a new, legitimately
+    // registered worktree. Its live backlink takes precedence.
+    let live_backlink = |directory: &Path| -> Result<bool> {
+        if !legacy {
+            return Ok(false);
+        }
+        let back = match fs::read(w.git_admin_dir.join("gitdir")) {
+            Ok(back) => back,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let back = OsStr::from_bytes(back.strip_suffix(b"\n").unwrap_or(&back));
+        Ok(worktree::resolved_target(&w.git_admin_dir.join(back))? == directory.join(".git"))
+    };
+    if !live_backlink(files)? {
+        let guarded = guard_gitfile(w, files, files)?;
+        ensure!(
+            guarded || legacy,
+            "CWT_RECOVERY_REQUIRED retained Git pointer changed at {:?}",
+            files
+        );
+    }
+    if w.backend == "overlay" {
+        if let Some(upper) = worktree::retained_upper(&c.common_dir, admin)? {
+            // The pointer in the upper was created for the merged view.
+            if !live_backlink(&upper)? {
+                let guarded = guard_gitfile(w, &upper, files)?;
+                ensure!(
+                    guarded || legacy,
+                    "CWT_RECOVERY_REQUIRED retained upper Git pointer changed at {:?}",
+                    upper
+                );
+            }
+        } else {
+            ensure!(legacy, "CWT_RECOVERY_REQUIRED retained upper missing");
+        }
+    }
+    Ok(())
+}
+
+// Caller holds the repository lock. Scan the old format once before
+// allocating another Git admin name, or when the operator requests repair.
+pub(super) fn migrate_retained(c: &GitContext) -> Result<()> {
+    let root = store(c).join("retained");
+    let marker = root.join("gitfiles-v1");
+    if !root.is_dir() || marker.is_file() {
+        return Ok(());
+    }
+    ensure!(root.canonicalize()? == root, "retained archive store moved");
+    // Only a recorded retirement owns an archive. A user may also keep
+    // unrelated directories or copies of individual registrations here.
+    for w in allocation_history(c)? {
+        if w.lifecycle != "removed" {
+            continue;
+        }
+        let (files, admin) = archive_paths(c, &w)?;
+        if admin.try_exists()? {
+            guard_archive(c, &w, &files, &admin, true)?;
+        }
+    }
+    journal::write(&marker, b"1\n")
+}
+
+fn archive(c: &GitContext, w: &WorkspaceHandle) -> Result<(PathBuf, PathBuf)> {
+    let (files, admin) = archive_paths(c, w)?;
     ensure!(
         !files.try_exists()? && !admin.try_exists()?,
         "archive path already occupied"
@@ -507,10 +667,7 @@ pub fn remove(c: &GitContext, p: &Path, policy: RemovePolicy) -> Result<RemoveRe
     // as soon as its administrative directory leaves common/worktrees.
     fs::rename(&w.path, &files)?;
     File::open(files.parent().unwrap())?.sync_all()?;
-    fs::rename(&w.git_admin_dir, &admin)?;
-    File::open(w.git_admin_dir.parent().unwrap())?.sync_all()?;
-    File::open(admin.parent().unwrap())?.sync_all()?;
-    stage(c, &mut w, "removed", &())?;
+    finish_removal(c, &mut w, &files, &admin)?;
     Ok(RemoveReport {
         workspace_id: w.workspace_id,
         retained_files: files,
@@ -615,15 +772,7 @@ fn cancel_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<()> {
 }
 
 fn resume_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<()> {
-    let files = w
-        .path
-        .parent()
-        .context("missing archive parent")?
-        .join(format!(".cowtree-retained-{}", w.workspace_id));
-    let admin = store(c)
-        .join("retained")
-        .join(&w.workspace_id)
-        .join("registration");
+    let (files, admin) = archive_paths(c, w)?;
     if !files.try_exists()? && !admin.try_exists()? && w.path.is_dir() {
         if w.backend == "overlay" {
             worktree::restore_deactivated(&c.common_dir, &w.path)?;
@@ -635,19 +784,26 @@ fn resume_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<()> {
         "CWT_RECOVERY_REQUIRED inspect original and retained path {:?}",
         files
     );
+    finish_removal(c, w, &files, &admin)
+}
+
+fn finish_removal(
+    c: &GitContext,
+    w: &mut WorkspaceHandle,
+    files: &Path,
+    admin: &Path,
+) -> Result<()> {
     if !admin.try_exists()? {
-        ensure!(
-            fs::read(w.git_admin_dir.join("cowtree-id"))? == w.workspace_id.as_bytes()
-                && fs::read_to_string(w.git_admin_dir.join("locked"))?.trim_end() == reason(w),
-            "registration owner changed"
-        );
-        fs::rename(&w.git_admin_dir, &admin)?;
+        check_git_operation(w)?;
+        check_protected_refs(c, w)?;
+        guard_archive(c, w, files, &w.git_admin_dir, false)?;
+        fs::rename(&w.git_admin_dir, admin)?;
         File::open(w.git_admin_dir.parent().unwrap())?.sync_all()?;
         File::open(admin.parent().unwrap())?.sync_all()?;
+    } else {
+        // An interrupted older binary could have moved the registration
+        // before guarding the archived directory.
+        guard_archive(c, w, files, admin, false)?;
     }
-    ensure!(
-        fs::read(admin.join("cowtree-id"))? == w.workspace_id.as_bytes(),
-        "retained registration owner changed"
-    );
     stage(c, w, "removed", &())
 }

@@ -190,6 +190,10 @@ if test -f custom-output; then out=custom-kit; fi
 mkdir -p "$out"
 pwd > "$out/tsconfig.json"
 touch "$out/ambient.d.ts"
+if test -f app/pages/search/+page.svelte; then
+  mkdir -p "$out/types/app/pages/search"
+  touch "$out/types/app/pages/search/\$types.d.ts"
+fi
 KIT
       chmod 755 node_modules/@sveltejs/kit/cli
       ln -sf ../@sveltejs/kit/cli node_modules/.bin/svelte-kit
@@ -407,7 +411,14 @@ fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
     let worktree = f.root.join("kit");
     let sync_calls = f.root.join("sync-calls");
     assert_eq!(fs::read(&sync_calls)?, b"sync\n");
-    let routes = worktree.join("src/routes/search");
+    let generated = worktree.join(".svelte-kit/dev/+generated.svelte");
+    fs::create_dir_all(generated.parent().unwrap())?;
+    fs::write(&generated, b"ignored dev output")?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "ready"
+    );
+    let routes = worktree.join("app/pages/search");
     fs::create_dir_all(&routes)?;
     fs::write(routes.join("+page.svelte"), "<h1>Search</h1>")?;
     assert_eq!(
@@ -424,6 +435,33 @@ fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
         fs::read_to_string(&tsconfig)?.trim_end(),
         worktree.canonicalize()?.to_str().unwrap()
     );
+    let ambient = worktree.join(".svelte-kit/ambient.d.ts");
+    fs::remove_file(&ambient)?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    assert!(!f.cowtree(&["doctor", "--deep"])?.status.success());
+    assert!(f
+        .cowtree(&[
+            "run",
+            "../kit",
+            "--",
+            "test",
+            "-f",
+            ".svelte-kit/ambient.d.ts"
+        ])?
+        .status
+        .success());
+    assert!(ambient.is_file());
+    let declarations = worktree.join(".svelte-kit/types/app/pages/search/$types.d.ts");
+    fs::remove_file(&declarations)?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "stale"
+    );
+    f.ok(&["prepare", "../kit"])?;
+    assert!(declarations.is_file());
     fs::remove_file(&tsconfig)?;
     assert_eq!(
         f.ok(&["status", "../kit"])?[0]["environment_readiness"],
@@ -497,6 +535,90 @@ fn local_grant_change_applies_to_ready_worktree_and_preserves_destination_edits(
     f.ok(&["enable", "--preset", "bun-sveltekit"])?;
     f.ok(&["prepare", "../work"])?;
     assert_eq!(fs::read(copy)?, b"workspace");
+    Ok(())
+}
+
+#[test]
+fn local_resolver_config_is_authorized_before_copy_and_survives_relocation() -> Result<()> {
+    let mut f = BunProject::new()?;
+    f.commit()?;
+    let original = b"save-exact=true\n";
+    fs::write(f.repo.join(".npmrc"), original)?;
+    f.ok(&[
+        "enable",
+        "--preset",
+        "bun-sveltekit",
+        "--copy-local",
+        ".npmrc",
+    ])?;
+    f.ok(&["add", "--detach", "../initial"])?;
+    let wt = f.root.join("initial");
+    assert_eq!(fs::read(wt.join(".npmrc"))?, original);
+    fs::write(wt.join(".npmrc"), b"changed=true")?;
+    assert!(!f.cowtree(&["prepare", "../initial"])?.status.success());
+    assert_eq!(fs::read(wt.join(".npmrc"))?, b"changed=true");
+    f.ok(&["eject", "../initial"])?;
+    f.git(&["worktree", "remove", "--force", "../initial"])?;
+
+    // A pre-identity grant in the old schema remains usable in place.
+    let policy_file = f.repo.join(".git/cowtree/bun-policy.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&policy_file)?)?;
+    legacy["copy_local"]
+        .as_object_mut()
+        .unwrap()
+        .remove("source_id");
+    fs::write(&policy_file, serde_json::to_vec(&legacy)?)?;
+    f.ok(&["add", "--detach", "../legacy"])?;
+    assert_eq!(fs::read(f.root.join("legacy/.npmrc"))?, original);
+    f.ok(&["eject", "../legacy"])?;
+    f.git(&["worktree", "remove", "--force", "../legacy"])?;
+    f.ok(&["enable", "--preset", "bun-sveltekit"])?;
+    let renamed = f.root.join("renamed-primary");
+    fs::rename(&f.repo, &renamed)?;
+    f.repo = renamed;
+    f.ok(&["enable", "--preset", "bun-sveltekit"])?;
+    f.ok(&["add", "--detach", "../next"])?;
+    let next = f.root.join("next");
+    assert_eq!(fs::read(next.join(".npmrc"))?, original);
+    fs::remove_file(next.join(".npmrc"))?;
+    fs::write(
+        next.join("package.json"),
+        r#"{"name":"fixture","scripts":{"postinstall":"touch UNAPPROVED"}}"#,
+    )?;
+    assert!(!f.cowtree(&["prepare", "../next"])?.status.success());
+    assert!(!next.join(".npmrc").exists());
+    assert!(!next.join("UNAPPROVED").exists());
+    Ok(())
+}
+
+#[test]
+fn a_reused_linked_checkout_cannot_supply_files_for_an_old_grant() -> Result<()> {
+    let f = BunProject::new()?;
+    f.commit()?;
+    f.git(&["worktree", "add", "--detach", "../linked"])?;
+    let source = f.root.join("linked");
+    fs::write(source.join("source.private"), b"first")?;
+    let grant = f
+        .command(env!("CARGO_BIN_EXE_cowtree"))?
+        .current_dir(&source)
+        .args([
+            "enable",
+            "--preset",
+            "bun-sveltekit",
+            "--copy-local",
+            "source.private",
+        ])
+        .output()?;
+    assert!(grant.status.success(), "{grant:?}");
+    f.ok(&["add", "--detach", "../first"])?;
+    assert_eq!(fs::read(f.root.join("first/source.private"))?, b"first");
+    f.git(&["worktree", "remove", "--force", "../linked"])?;
+    f.git(&["worktree", "add", "--detach", "../linked"])?;
+    fs::write(source.join("source.private"), b"second")?;
+    let result = f.cowtree(&["add", "--detach", "../second"])?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("different worktree"));
+    assert!(!f.root.join("second/source.private").exists());
     Ok(())
 }
 

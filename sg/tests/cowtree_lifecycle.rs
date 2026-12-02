@@ -504,6 +504,83 @@ fn detached_tip_can_be_retired_after_a_ref_is_created_for_it() {
 }
 
 #[test]
+fn attached_worktree_keeps_its_private_commit_reachable_through_gc() {
+    let root = fixture();
+    let repo = root.0.join("repo");
+    git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+    let w = report(&root, &["add", "--ephemeral", "-b", "topic", "../wt"]);
+    let wt = root.0.join("wt");
+    git(&wt, &["switch", "--detach"]);
+    fs::write(wt.join("tracked"), "saved work").unwrap();
+    git(&wt, &["commit", "-aqm", "private work"]);
+    let oid = String::from_utf8(git(&wt, &["rev-parse", "HEAD"]).stdout).unwrap();
+    let oid = oid.trim();
+    for ns in ["worktree", "bisect", "rewritten"] {
+        git(&wt, &["update-ref", &format!("refs/{ns}/save"), oid]);
+    }
+    git(&wt, &["switch", "topic"]);
+    for ns in ["worktree", "bisect", "rewritten"] {
+        refused(&root, &["remove", "../wt"], "worktree-private ref");
+        let gc = report(&root, &["gc"]);
+        assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
+        assert!(
+            !String::from_utf8(git(&repo, &["prune", "--dry-run", "--expire=now"]).stdout)
+                .unwrap()
+                .contains(oid)
+        );
+        if ns != "rewritten" {
+            git(&wt, &["update-ref", "-d", &format!("refs/{ns}/save")]);
+        }
+    }
+    git(&repo, &["branch", "saved", oid]);
+    assert_eq!(
+        report(&root, &["gc"])["retired"][0]["workspace_id"],
+        w["workspace_id"]
+    );
+    assert_eq!(git(&repo, &["show", "saved:tracked"]).stdout, b"saved work");
+}
+
+#[test]
+fn private_annotated_tag_needs_its_tag_object_preserved() {
+    let root = fixture();
+    let repo = root.0.join("repo");
+    report(&root, &["add", "-b", "topic", "../wt"]);
+    let wt = root.0.join("wt");
+    git(&wt, &["tag", "-a", "-m", "preserve annotation", "source"]);
+    git(
+        &wt,
+        &["update-ref", "refs/worktree/archive", "refs/tags/source"],
+    );
+    git(&wt, &["tag", "-d", "source"]);
+    refused(&root, &["remove", "../wt"], "refs/worktree/archive");
+    git(
+        &wt,
+        &["update-ref", "refs/tags/saved", "refs/worktree/archive"],
+    );
+    report(&root, &["remove", "../wt"]);
+    assert_eq!(git(&repo, &["cat-file", "-t", "saved"]).stdout, b"tag\n");
+}
+
+#[test]
+fn private_retirement_index_does_not_invoke_user_hooks() {
+    let root = fixture();
+    report(&root, &["add", "-b", "topic", "../wt"]);
+    let wt = root.0.join("wt");
+    git(&wt, &["update-index", "--assume-unchanged", "tracked"]);
+    let hook = root.0.join("hooks/post-index-change");
+    fs::write(&hook, b"#!/bin/sh\ncase \"$GIT_INDEX_FILE\" in *cowtree-inspect-*) echo LEAK >> \"$COUNTER\" ;; esac\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let count = root.0.join("count");
+    let before = fs::read(&count).unwrap();
+    fs::write(wt.join("tracked"), "hidden edit").unwrap();
+    refused(&root, &["remove", "../wt"], "tracked or staged changes");
+    assert_eq!(fs::read(&count).unwrap(), before);
+    fs::write(wt.join("tracked"), "committed").unwrap();
+    report(&root, &["remove", "../wt"]);
+    assert_eq!(fs::read(count).unwrap(), before);
+}
+
+#[test]
 fn active_git_operation_blocks_gc_even_with_clean_porcelain() {
     let root = fixture();
     let w = report(
@@ -683,6 +760,97 @@ echo amended > "$1"
     assert!(commit.wait().unwrap().success());
     assert_eq!(kept["kept"][0]["workspace_id"], w["workspace_id"]);
     assert_eq!(git(&wt, &["log", "-1", "--format=%s"]).stdout, b"amended\n");
+}
+
+fn assert_retained_git_is_inert(root: &Temp, archived: &Path) {
+    let wt = root.0.join("wt");
+    let index = git(&wt, &["ls-files", "--stage", "-z"]).stdout;
+    for args in [&["status"][..], &["add", "tracked"]] {
+        let out = Command::new("git")
+            .current_dir(archived)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} accepted archived pointer");
+    }
+    assert_eq!(git(&wt, &["ls-files", "--stage", "-z"]).stdout, index);
+}
+
+#[test]
+fn retained_files_cannot_rebind_to_a_reused_git_registration() {
+    for relative in [false, true] {
+        let root = fixture();
+        let w = report(&root, &["add", "-b", "first", "../wt"]);
+        let wt = root.0.join("wt");
+        if relative {
+            fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        }
+        fs::write(wt.join("tracked"), "first branch").unwrap();
+        git(&wt, &["commit", "-aqm", "first"]);
+        let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
+        let reused = report(&root, &["add", "-b", "second", "../wt"]);
+        assert_eq!(w["git_admin_dir"], reused["git_admin_dir"]);
+        assert_retained_git_is_inert(&root, &archived);
+        assert_eq!(fs::read(archived.join("tracked")).unwrap(), b"first branch");
+    }
+}
+
+#[test]
+fn repair_and_allocation_guard_legacy_archives_once() {
+    for repair in [false, true] {
+        let root = fixture();
+        report(&root, &["add", "-b", "old", "../wt"]);
+        let wt = root.0.join("wt");
+        let link = fs::read(wt.join(".git")).unwrap();
+        let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
+        fs::write(archived.join(".git"), &link).unwrap();
+        let unrelated = root
+            .0
+            .join("repo/.git/cowtree/retained")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("notes"), "keep").unwrap();
+        if repair {
+            report(&root, &["repair"]);
+        }
+        report(&root, &["add", "-b", "next", "../wt"]);
+        assert_retained_git_is_inert(&root, &archived);
+        assert!(fs::read(archived.join(".git")).unwrap().ends_with(&link));
+        assert_eq!(fs::read(unrelated.join("notes")).unwrap(), b"keep");
+        report(&root, &["repair"]);
+    }
+}
+
+#[test]
+fn legacy_archive_migration_preserves_a_new_registered_checkout_at_the_archive_path() {
+    let root = fixture();
+    let repo = root.0.join("repo");
+    report(&root, &["add", "-b", "old", "../wt"]);
+    let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
+    fs::rename(&archived, root.0.join("original-archive")).unwrap();
+    git(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-b",
+            "new",
+            "../wt",
+        ],
+    );
+    git(
+        &repo,
+        &["worktree", "move", "../wt", archived.to_str().unwrap()],
+    );
+    let link = fs::read(archived.join(".git")).unwrap();
+    report(&root, &["repair"]);
+    assert_eq!(fs::read(archived.join(".git")).unwrap(), link);
+    assert_eq!(
+        git(&archived, &["branch", "--show-current"]).stdout,
+        b"new\n"
+    );
 }
 
 #[test]
@@ -991,6 +1159,19 @@ exec git "$@"
     assert_eq!(fs::read(wt.join("new-owner")).unwrap(), b"reused path");
     assert!(admin.join("index").is_file());
     fs::rename(&wt, root.0.join("moved-aside")).unwrap();
+    git(
+        &admin,
+        &["update-ref", "refs/worktree/late", "HEAD:tracked"],
+    );
+    refused(&root, &["repair"], "refs/worktree/late");
+    git(
+        &admin,
+        &[
+            "update-ref",
+            "refs/tags/keep-late-object",
+            "refs/worktree/late",
+        ],
+    );
     for _ in 0..2 {
         report(&root, &["repair"]);
         assert!(report(&root, &["status"]).as_array().unwrap().is_empty());
@@ -1011,6 +1192,8 @@ exec git "$@"
         .output()
         .unwrap());
     assert_eq!(archived_index.stdout, index);
+    report(&root, &["add", "-b", "replacement", "../wt"]);
+    assert_retained_git_is_inert(&root, &archived_files);
     git(
         &root.0.join("repo"),
         &["show-ref", "--verify", "refs/heads/feature"],

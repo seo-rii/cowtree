@@ -319,7 +319,10 @@ fn stage(
 }
 
 pub(crate) fn retired(phase: &str) -> bool {
-    matches!(phase, "rejected" | "removed" | "ejected")
+    matches!(
+        phase,
+        "rejected" | "removed" | "externally_removed" | "ejected"
+    )
 }
 
 pub fn workspaces(c: &GitContext) -> Result<Vec<WorkspaceHandle>> {
@@ -452,6 +455,7 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
     let _guard = exclusive(c, &path)?;
     let repo_guard = repo_lock(c)?;
     let repo_id = repo_identity(c)?;
+    lifecycle::migrate_retained(c)?;
     ensure!(
         !managed(c, &path)?,
         "destination already belongs to a cowtree operation"
@@ -658,7 +662,7 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
         );
     }
     stage(c, w, "hook_started", events)?;
-    let status = worktree::checkout_hook::run(&c.git, &invoking, &w.path, &head)?;
+    let status = worktree::checkout_hook::run(&c.git, &invoking, &w.path, Some(&head))?;
     if status != 0 {
         w.git_readiness = "hook_failed".into();
         stage(c, w, "hook_failed", events)?;
@@ -759,6 +763,44 @@ fn ready_locked(
     Ok(w)
 }
 
+// A dangling symlink is still an occupied entry. Access and I/O errors
+// must remain distinguishable from proven absence.
+fn missing_entry(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| format!("inspect {:?}", path)),
+    }
+}
+
+fn record_external_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<bool> {
+    if !matches!(w.backend.as_str(), "git-checkout" | "cow-clone")
+        || w.dependency_lower.is_some()
+        || w.git_admin_dir.parent() != Some(c.common_dir.join("worktrees").as_path())
+        || !missing_entry(&w.git_admin_dir)?
+        || !missing_entry(&w.path)?
+    {
+        return Ok(false);
+    }
+    let registrations = output(c.command().args(["worktree", "list", "--porcelain", "-z"]))?;
+    let still_registered = registrations
+        .split(|b| *b == 0)
+        .filter_map(|line| line.strip_prefix(b"worktree "))
+        .any(|path| path == w.path.as_os_str().as_bytes());
+    ensure!(
+        !still_registered,
+        "CWT_RECOVERY_REQUIRED Git still registers {:?}",
+        w.path
+    );
+    w.operation_id = Uuid::new_v4().to_string();
+    w.git_readiness = "unavailable".into();
+    w.environment_readiness = "unavailable".into();
+    w.manager_lock = false;
+    w.degraded_reason = Some("Git registration and worktree disappeared outside cowtree".into());
+    stage(c, w, "externally_removed", &())?;
+    Ok(true)
+}
+
 pub fn status(c: &GitContext, p: Option<&Path>) -> Result<Vec<WorkspaceHandle>> {
     let mut list = match p {
         Some(p) => vec![require(c, p)?],
@@ -770,6 +812,27 @@ pub fn status(c: &GitContext, p: Option<&Path>) -> Result<Vec<WorkspaceHandle>> 
             && !worktree::healthy_registered(&c.common_dir, &w.path)?
         {
             w.lifecycle = "offline".into();
+        } else if w.git_readiness == "ready"
+            && !w.lifecycle.starts_with("eject_")
+            && w.lifecycle != "removing"
+        {
+            if let Err(error) = verify_registration(c, w) {
+                let missing = missing_entry(&w.git_admin_dir)
+                    .and_then(|admin_missing| Ok(admin_missing || missing_entry(&w.path)?));
+                let (phase, reason) = match missing {
+                    Ok(true) => ("registration_missing", format!("{error:#}")),
+                    Ok(false) => ("registration_changed", format!("{error:#}")),
+                    Err(inspect) => (
+                        "registration_unavailable",
+                        format!("{error:#}. {inspect:#}"),
+                    ),
+                };
+                w.lifecycle = phase.into();
+                w.git_readiness = "unavailable".into();
+                w.environment_readiness = "unavailable".into();
+                w.degraded_reason = Some(reason);
+                continue;
+            }
         }
         if w.environment_readiness == "ready"
             && (environment::current_key(&c.common_dir, &w.path)

@@ -822,6 +822,29 @@ fn wait_for_detach(state: &State) -> Result<()> {
     Ok(())
 }
 
+// An archived registration no longer has a discoverable linked worktree.
+// Verify the two persisted layer markers before guarding its physical upper.
+pub(crate) fn retained_upper(common: &Path, admin: &Path) -> Result<Option<PathBuf>> {
+    let state =
+        read_state(admin).context("CWT_RECOVERY_REQUIRED invalid retained overlay marker")?;
+    let layers = &state.overlay_dir;
+    anyhow::ensure!(
+        layers.parent() == Some(root(common).as_path()),
+        "unexpected retained layers"
+    );
+    let upper = layers.join("upper");
+    if !upper.try_exists()? {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        upper.canonicalize()? == upper
+            && fs::read(layers.join(OVERLAY_MARKER))? == fs::read(admin.join(OVERLAY_MARKER))?,
+        "CWT_RECOVERY_REQUIRED retained overlay identity changed"
+    );
+    wait_for_detach(&state)?;
+    Ok(Some(upper))
+}
+
 /// Recover the original view after a retirement or conversion was interrupted
 /// before publishing the replacement. Only rewrite our own previously restored
 /// gitfile in a directory otherwise completely empty.

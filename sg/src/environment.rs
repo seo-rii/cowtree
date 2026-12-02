@@ -6,6 +6,7 @@ mod tree;
 use anyhow::{bail, ensure, Context, Result};
 use inputs::{load, Inputs};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
@@ -75,7 +76,7 @@ pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -
         Value::Null
     };
     let allowlist = if paths.is_empty() {
-        local_policy(common_dir, &old)?
+        refresh_copy_source(common_dir, project, local_policy(common_dir, &old)?)?
     } else {
         validate_local(common_dir, project, paths)?
     };
@@ -94,7 +95,11 @@ pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -
 }
 
 fn authorized(common: &Path, project: &Path) -> Result<Inputs> {
-    let mut input = load(common, project)?;
+    let input = load(common, project)?;
+    authorize_inputs(common, input)
+}
+
+fn authorize_inputs(common: &Path, mut input: Inputs) -> Result<Inputs> {
     let saved: Value = serde_json::from_slice(
         &fs::read(policy(common)).context("enable the bun-sveltekit preset first")?,
     )?;
@@ -464,6 +469,41 @@ fn kit_tsconfig(cwd: &Path) -> Result<PathBuf> {
     Ok(outputs.pop().unwrap())
 }
 
+// Kit writes per-route declarations into outDir/types. A custom outDir may
+// also contain private data, so observe just the generated names and keep
+// cleanup ownership separate. Walk actual directories without following links.
+fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
+    let tsconfig = kit.join(kit_tsconfig(&project.join(kit))?);
+    let out = tsconfig.parent().context("missing Kit output directory")?;
+    let mut files = vec![out.join("ambient.d.ts")];
+    if project.join(out).join("non-ambient.d.ts").try_exists()? {
+        files.push(out.join("non-ambient.d.ts"));
+    }
+    let types = out.join("types");
+    match project.join(&types).symlink_metadata() {
+        Ok(meta) => {
+            ensure!(meta.is_dir(), "unexpected Kit types directory");
+            let mut dirs = vec![types];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(project.join(&dir))? {
+                    let entry = entry?;
+                    let rel = dir.join(entry.file_name());
+                    if entry.file_type()?.is_dir() {
+                        dirs.push(rel);
+                    } else if entry.file_name() == "$types.d.ts" {
+                        files.push(rel);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    files.push(tsconfig);
+    files.sort();
+    Ok(files)
+}
+
 pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let receipt = receipt(common_dir, project)?;
     let lease = crate::journal::lock(&receipt.with_extension("lock"))?;
@@ -472,11 +512,15 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         .context("CWT_WORKSPACE_BUSY environment preparation")?;
     let policy: Value = crate::journal::read(&policy(common_dir))?;
     let allowlist = local_policy(common_dir, &policy)?;
-    let mut input = authorized(common_dir, project)?;
     if !allowlist.is_null() {
+        let pending = pending_configs(common_dir, project, &allowlist)?;
+        authorize_inputs(
+            common_dir,
+            inputs::load_with_local_configs(common_dir, project, &pending)?,
+        )?;
         copy_local(common_dir, project, &allowlist)?;
-        input = authorized(common_dir, project)?;
     }
+    let input = authorized(common_dir, project)?;
     let previous = read_receipt(&receipt)?;
     let outputs: Vec<_> = input
         .modules
@@ -540,7 +584,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
             .arg(receipt.parent().unwrap().join("cowtree-bun-cache"));
         install(command, "workspace-local frozen install", &lease, None)?;
     }
-    let mut kit_configs = Vec::new();
+    let mut kit_files = std::collections::BTreeSet::new();
     for kit in &input.kits {
         let cwd = project.join(kit);
         let local = cwd.join("node_modules/.bin/svelte-kit");
@@ -575,7 +619,31 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         let mut command = Command::new(exe);
         command.current_dir(&cwd).arg("sync");
         run(command, "svelte-kit sync", &[&lease])?;
-        kit_configs.push(kit.join(kit_tsconfig(&cwd)?));
+        kit_files.extend(kit_required_files(project, kit)?);
+    }
+    // With unchanged inputs, a successful incremental sync must restore the
+    // declarations it previously produced before replacing their receipt.
+    if previous["key"] == input.readiness_key {
+        if let Some(files) = previous["required_files"].as_array() {
+            for file in files {
+                let rel = tree::relative(Path::new(
+                    file.as_str().context("invalid Kit file receipt")?,
+                ))?;
+                ensure!(
+                    kit_files.contains(rel),
+                    "Kit sync did not restore {}",
+                    rel.display()
+                );
+            }
+        }
+    }
+    for rel in &kit_files {
+        tree::real_parents(project, rel)?;
+        ensure!(
+            project.join(rel).symlink_metadata()?.is_file(),
+            "invalid Kit output {}",
+            rel.display()
+        );
     }
     let after = authorized(common_dir, project)?;
     if input.readiness_key != after.readiness_key {
@@ -650,8 +718,8 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     }
     write_json(
         &receipt,
-        &json!({"schema":1, "layout":2, "key":input.readiness_key, "roots":roots, "required":required,
-            "required_files":kit_configs, "packages":installed, "package_digests":package_digests}),
+        &json!({"schema":1, "layout":3, "key":input.readiness_key, "roots":roots, "required":required,
+            "required_files":kit_files, "packages":installed, "package_digests":package_digests}),
     )?;
     Ok(EnvironmentReport {
         input_key: input.readiness_key,
@@ -668,7 +736,7 @@ pub(crate) fn tree_digest(path: &Path) -> Result<String> {
 /// an entire node_modules tree.
 pub fn outputs_present(common: &Path, project: &Path) -> Result<bool> {
     let saved = read_receipt(&receipt(common, project)?)?;
-    if saved["layout"] != 2 {
+    if saved["layout"] != 3 {
         return Ok(false);
     }
     let root = project.canonicalize()?;
@@ -811,7 +879,7 @@ pub fn allow_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<(
 
 fn validate_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<Value> {
     let source = project.canonicalize()?;
-    receipt(common, &source)?;
+    let admin = copy_source_admin(common, &source)?;
     for path in paths {
         tree::real_parents(&source, path)?;
         ensure!(
@@ -827,7 +895,127 @@ fn validate_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<Va
         untracked(&source, path)?;
     }
     let paths = paths.iter().cloned().map(StoredPath).collect::<Vec<_>>();
-    Ok(json!({"schema":1,"source":StoredPath(source),"paths":paths}))
+    let identity =
+        source_identity(common, &admin, true)?.context("missing copy source identity")?;
+    Ok(json!({"schema":1, "source":StoredPath(source), "paths":paths, "source_id":identity}))
+}
+
+fn copy_source_admin(common: &Path, source: &Path) -> Result<PathBuf> {
+    let out = crate::git_runner::command(source)?
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "local copy source checkout is unavailable"
+    );
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::ffi::OsStr::from_bytes(
+        out.stdout
+            .strip_suffix(b"\n")
+            .context("invalid checkout root")?,
+    );
+    ensure!(
+        Path::new(root).canonicalize()? == source,
+        "local copy source is no longer the checkout root"
+    );
+    Ok(receipt(common, source)?
+        .parent()
+        .context("missing source registration")?
+        .to_owned())
+}
+
+// A linked worktree's admin basename or inode can be reused. A marker in
+// the registration follows moves and survives overlay remounts.
+fn source_identity(common: &Path, admin: &Path, create: bool) -> Result<Option<String>> {
+    if common.canonicalize()? == admin {
+        return Ok(Some("primary".into()));
+    }
+    let marker = admin.join("cowtree-copy-source-id");
+    let _guard = if create {
+        let lock = crate::journal::lock(&admin.join("cowtree-copy-source.lock"))?;
+        lock.lock()?;
+        Some(lock)
+    } else {
+        None
+    };
+    match fs::read_to_string(&marker) {
+        Ok(id) => {
+            crate::journal::checked_uuid(&id)?;
+            Ok(Some(id))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound && create => {
+            let id = Uuid::new_v4().to_string();
+            crate::journal::write(&marker, id.as_bytes())?;
+            Ok(Some(id))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn checked_copy_source(common: &Path, cfg: &Value) -> Result<PathBuf> {
+    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
+    let StoredPath(source) = serde_json::from_value(cfg["source"].clone())?;
+    let admin = copy_source_admin(common, &source)?;
+    if let Some(value) = cfg.get("source_id") {
+        let id = value.as_str().context("invalid copy source identity")?;
+        ensure!(
+            source_identity(common, &admin, false)?.as_deref() == Some(id),
+            "local copy source belongs to a different worktree; review --copy-local paths"
+        );
+    }
+    Ok(source)
+}
+
+fn refresh_copy_source(common: &Path, project: &Path, cfg: Value) -> Result<Value> {
+    if cfg.is_null() {
+        return Ok(cfg);
+    }
+    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
+    let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
+    let paths: Vec<_> = paths.into_iter().map(|p| p.0).collect();
+    // Re-enabling from a different checkout keeps the original source.
+    // A moved checkout must still have the identity saved in its grant.
+    let source = match checked_copy_source(common, &cfg) {
+        Ok(source) => source,
+        Err(error) => {
+            let root = project.canonicalize()?;
+            let id = source_identity(common, &copy_source_admin(common, &root)?, false)?;
+            ensure!(id.is_some() && cfg["source_id"].as_str() == id.as_deref(),
+                "local copy source changed ({error}); enable with explicit --copy-local paths to select a new source");
+            root
+        }
+    };
+    validate_local(common, &source, &paths)
+}
+
+fn pending_configs(
+    common: &Path,
+    project: &Path,
+    cfg: &Value,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let source = checked_copy_source(common, cfg)?;
+    let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
+    let mut pending = BTreeMap::new();
+    for StoredPath(rel) in paths {
+        if !matches!(
+            rel.to_str(),
+            Some(".npmrc" | "bunfig.toml" | "pnpm-workspace.yaml")
+        ) || project.join(&rel).try_exists()?
+        {
+            continue;
+        }
+        tree::real_parents(&source, &rel)?;
+        let path = source.join(&rel);
+        ensure!(
+            path.symlink_metadata()?.is_file(),
+            "non-regular allowlist source"
+        );
+        untracked(&source, &rel)?;
+        untracked(project, &rel)?;
+        pending.insert(rel, fs::read(path)?);
+    }
+    Ok(pending)
 }
 
 fn local_policy(common: &Path, saved: &Value) -> Result<Value> {
@@ -843,10 +1031,8 @@ fn local_policy(common: &Path, saved: &Value) -> Result<Value> {
 }
 
 fn copy_local(common: &Path, project: &Path, cfg: &Value) -> Result<()> {
-    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
-    let StoredPath(source) = serde_json::from_value(cfg["source"].clone())?;
+    let source = checked_copy_source(common, cfg)?;
     let source = source.as_path();
-    receipt(common, source)?;
     let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
     for StoredPath(rel) in paths {
         let rel = tree::relative(&rel)?;

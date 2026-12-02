@@ -386,7 +386,13 @@ A successful `add --json` emits one JSON object with this contract:
 | `ephemeral` | boolean | Whether the created worktree is marked disposable. The harness chooses: the allocations above pass `--ephemeral`, while [Claude Code hook](#claude-code) allocations are persistent. |
 
 The harness must reject malformed JSON, a relative or inside-source provider
-path, disagreement among `worktree`, `path`, and `cleanup_token`, a detached
+path, or a path that cannot be represented as UTF-8. In a cowtree-enabled
+repository, a managed `simgit add --json` checks the resolved destination
+before Git registers it. Plain managed add writes Unix path bytes. Providers
+supporting byte-array paths can use the separate `cowtree add --json` interface.
+
+The harness must also reject
+disagreement among `worktree`, `path`, and `cleanup_token`, a detached
 allocation with a non-null branch, or a branch allocation without a string
 branch. It must inspect the actual returned `mode` after creation even when the
 preflight predicted a mode. If CoW was required, only `cow-clone` or `overlay`

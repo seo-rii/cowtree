@@ -40,6 +40,25 @@ def check(binary, root):
         git("commit", "-qm", "first")
         run(binary, "setup", "--git", shutil.which("git"), "--shim-dir", root / "bin")
         run(binary, "enable")
+        # A normal index hook may generate files in the checked-out project.
+        # Neither the original checkout nor a sealed baseline may receive them.
+        hook = repo / ".git/hooks/post-index-change"
+        hook.parent.mkdir(exist_ok=True)
+        marker = ".generated-index"
+        hook.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD|$1|$2|${GIT_INDEX_FILE-}" >> .generated-index\n')
+        hook.chmod(0o755)
+        git("worktree", "add", "--detach", root / "hook-native", "HEAD")
+        hooked = add("hook-managed", force=False)
+        assert hooked["backend"] == "git-checkout"
+        for name in ("hook-native", "hook-managed"):
+            target = root / name
+            assert (target / marker).read_text() == f"{target}|1|0|\n"
+        assert not (repo / marker).exists()
+        assert not any((repo / ".git/simgit/baselines").rglob(marker))
+        hook.unlink()
+        recovered = add("hook-removed")
+        assert recovered["backend"] == "overlay" and not (root / "hook-removed" / marker).exists()
+
         first = add("first")
         assert first["backend"] == "overlay"
         assert git("rev-parse", "--verify", "ORIG_HEAD", cwd=root / "first") == git("rev-parse", "HEAD")

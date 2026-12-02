@@ -8,6 +8,7 @@ mod deleted_worktrees;
 mod doctor_and_output;
 mod locks;
 mod maintenance;
+mod managed_paths;
 mod remove;
 mod repo_discovery;
 mod run;

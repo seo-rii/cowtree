@@ -688,7 +688,15 @@ pub(super) fn allocate_git_worktree(
     // index is built first and the cone configured after it, which is the
     // order in which `sparse-checkout set` materializes the cone itself.
     register_worktree(repo, branch, target, base, kind)?;
-    if let Err(error) = populate_git(target, sparse) {
+    let preserve = || {
+        format!("CWT_RECOVERY_REQUIRED: preserved registered worktree at {} because an index hook may have changed it", target.display())
+    };
+    let hook_may_edit =
+        destination_index_hook(target, Some(&repo.common_git_dir)).with_context(preserve)?;
+    if let Err(error) = populate_git(target, sparse, hook_may_edit) {
+        if hook_may_edit {
+            return Err(error.context(preserve()));
+        }
         return Err(rolled_back(
             repo,
             target,
@@ -700,7 +708,12 @@ pub(super) fn allocate_git_worktree(
     finish_checkout(repo, target)
 }
 
-fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
+/// Capture the destination's hook configuration before Git writes the index.
+fn destination_index_hook(target: &Path, common_dir: Option<&Path>) -> Result<bool> {
+    cow::index_hook_possible(target, &cow::checkout_config(target)?, common_dir)
+}
+
+fn populate_git(target: &Path, sparse: &[String], hook_may_edit: bool) -> Result<()> {
     if sparse.is_empty() {
         run_git_at(
             target,
@@ -713,7 +726,7 @@ fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
         reapply_sparse(target)?;
         run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
     }
-    ensure_clean(target)
+    verify_checkout_status(target, hook_may_edit)
 }
 
 fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
@@ -727,8 +740,7 @@ fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
 }
 
 fn run_post_checkout_hook(repo: &RepoContext, target: &Path) -> Result<()> {
-    let head = git_path_output(target, ["rev-parse", "HEAD"])?;
-    let status = super::checkout_hook::run(&repo.git, &repo.top_level, target, &head)?;
+    let status = super::checkout_hook::run(&repo.git, &repo.top_level, target, None)?;
     anyhow::ensure!(
         status == 0,
         "post-checkout hook exited with status {status}"
@@ -944,7 +956,7 @@ pub(crate) fn materialize_with_dependencies(
         target.display()
     );
     if requested == "git-checkout" {
-        populate_git(target, &[])?;
+        populate_git(target, &[], destination_index_hook(target, None)?)?;
         return Ok(requested.to_owned());
     }
     let repo = discover_repo(target)?;
@@ -953,7 +965,11 @@ pub(crate) fn materialize_with_dependencies(
         || (requested == "overlay"
             && !overlay_source_compatible(target, target, Some(actual.as_ref()))?)
     {
-        populate_git(target, &[])?;
+        populate_git(
+            target,
+            &[],
+            destination_index_hook(target, Some(&repo.common_git_dir))?,
+        )?;
         return Ok("git-checkout".into());
     }
     match requested {
@@ -1007,11 +1023,19 @@ fn warn_if_inside_repository(repo: &RepoContext, target: &Path) {
 }
 
 fn ensure_clean(worktree: &Path) -> Result<()> {
-    let output = git_output_at(worktree, ["status", "--porcelain"])?;
+    verify_checkout_status(worktree, false)
+}
+
+fn verify_checkout_status(worktree: &Path, hook_may_edit: bool) -> Result<()> {
+    // Verification must not refresh the index and trigger another user hook.
+    let output = git_command_at(worktree)?
+        .args(["status", "--porcelain"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()?;
     if !output.status.success() {
         return Err(git_failure("git status --porcelain", &output));
     }
-    if !output.stdout.is_empty() {
+    if !hook_may_edit && !output.stdout.is_empty() {
         bail!(
             "populated worktree does not match its index:\n{}",
             String::from_utf8_lossy(&output.stdout)
