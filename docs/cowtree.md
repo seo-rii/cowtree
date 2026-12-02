@@ -89,8 +89,8 @@ to a branch keeps detached work recoverable. A private
 ref pointing to a tag object, tree, or blob can be preserved by copying the
 ref to a shared tag. For tracked files marked assume-unchanged or skip-worktree, cowtree
 checks the working bytes through a private Git index before retirement.
-Edits in those files prevent removal. Repair restores a missing
-manager lock and reports a conflicting native user lock.
+Edits in those files prevent removal. Repair and launch restore a missing
+manager lock and report a conflicting native user lock.
 
 Automatic workspace cleanup is opt-in. `cowtree add --ephemeral ...`
 creates an eligible workspace. `cowtree gc` applies the same safety checks

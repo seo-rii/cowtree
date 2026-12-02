@@ -692,6 +692,56 @@ fn manager_cannot_retire_a_worktree_after_native_git_replaces_its_lock() {
 }
 
 #[test]
+fn concurrent_launches_restore_a_missing_native_lock_and_respect_foreign_locks() {
+    use std::process::Stdio;
+
+    let root = fixture();
+    let w = report(&root, &["add", "-b", "feature", "../wt"]);
+    let repo = root.0.join("repo");
+    let locked = path_in(&w, "git_admin_dir").join("locked");
+    let initial = fs::read(&locked).unwrap();
+    let mut session = cli(
+        &root,
+        &[
+            "run",
+            "../wt",
+            "--",
+            "sh",
+            "-c",
+            "touch ../leased; read -r line || :",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let gate = session.stdin.take().unwrap();
+    wait_for_file(&root.0.join("leased"));
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    let readers: Vec<_> = (0..4)
+        .map(|_| cli(&root, &["run", "../wt", "--", "true"]).spawn().unwrap())
+        .collect();
+    for mut reader in readers {
+        assert!(reader.wait().unwrap().success());
+    }
+    assert_eq!(fs::read(&locked).unwrap(), initial);
+
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    git(
+        &repo,
+        &["worktree", "lock", "--reason", "operator", "../wt"],
+    );
+    refused(
+        &root,
+        &["run", "../wt", "--", "touch", "../unexpected-child"],
+        "lock has changed",
+    );
+    assert!(!root.0.join("unexpected-child").exists());
+    assert_eq!(fs::read_to_string(&locked).unwrap().trim_end(), "operator");
+    drop(gate);
+    assert!(session.wait().unwrap().success());
+}
+
+#[test]
 fn native_unlock_is_reconciled_without_overwriting_foreign_locks() {
     let root = fixture();
     let w = report(&root, &["add", "-b", "work", "../wt"]);

@@ -25,9 +25,17 @@ pub(super) fn health(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
 
 fn restore_manager_lock(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
     let lock = w.git_admin_dir.join("locked");
+    let expected = reason(w);
+    if fs::read_to_string(&lock).is_ok_and(|value| value.trim_end() == expected) {
+        return Ok(());
+    }
+    // Ready launchers hold shared path leases. Serialize repairs, then
+    // recheck both the native owner and the registration before changing it.
+    let _allocation = repo_lock(c)?;
+    verify_registration(c, w)?;
     match fs::read_to_string(&lock) {
         Ok(value) => ensure!(
-            value.trim_end() == reason(w),
+            value.trim_end() == expected,
             "workspace lock has changed at {:?}",
             w.path
         ),
@@ -35,7 +43,7 @@ fn restore_manager_lock(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             success(
                 c.command()
                     .args(["worktree", "lock", "--reason"])
-                    .arg(reason(w))
+                    .arg(&expected)
                     .arg("--")
                     .arg(&w.path)
                     .status()?,
@@ -215,10 +223,11 @@ pub fn run(c: &GitContext, p: &Path, args: &[OsString]) -> Result<i32> {
     if !ready {
         drop(lease);
         lease = exclusive(c, &path)?;
-        let original = w.workspace_id;
+        let original_id = w.workspace_id;
+        let generation = w.generation;
         w = require(c, p)?;
         ensure!(
-            w.workspace_id == original,
+            w.workspace_id == original_id && w.generation == generation,
             "workspace was replaced before preparation"
         );
         health(c, &w)?;
@@ -231,11 +240,13 @@ pub fn run(c: &GitContext, p: &Path, args: &[OsString]) -> Result<i32> {
             .try_lock_shared()
             .context("CWT_WORKSPACE_BUSY acquiring session lease")?;
     }
+    let current = require(c, p)?;
     ensure!(
-        require(c, p)?.workspace_id == w.workspace_id,
+        current.workspace_id == w.workspace_id && current.generation == w.generation,
         "workspace changed while acquiring lease"
     );
     verify_registration(c, &w)?;
+    restore_manager_lock(c, &w)?;
     environment::ensure_idle(&c.common_dir, &w.path)?;
     let mut cmd = Command::new(program);
     cmd.current_dir(&path)
