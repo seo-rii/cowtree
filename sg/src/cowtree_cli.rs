@@ -157,18 +157,35 @@ fn unit_dir() -> Result<PathBuf> {
         .join("systemd/user"))
 }
 
+const TIMER: &str = "cowtree-repair.timer";
+const SERVICE: &str = "cowtree-repair.service";
+
+fn owned_integration(path: &Path, shim: bool) -> Result<bool> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if shim {
+        ensure!(
+            metadata.is_symlink() && path.canonicalize()? == env::current_exe()?.canonicalize()?,
+            "unexpected shim at {:?}",
+            path
+        );
+    } else {
+        ensure!(
+            metadata.is_file() && fs::read(path)?.starts_with(b"# Managed by cowtree\n"),
+            "foreign unit at {}",
+            path.display()
+        );
+    }
+    Ok(true)
+}
+
 fn install_service() -> Result<()> {
     let dir = unit_dir()?;
-    for name in ["cowtree-repair.service", "cowtree-repair.timer"] {
-        let p = dir.join(name);
-        if p.symlink_metadata().is_ok() {
-            ensure!(
-                p.symlink_metadata()?.is_file()
-                    && fs::read(&p)?.starts_with(b"# Managed by cowtree\n"),
-                "foreign unit at {}",
-                p.display()
-            );
-        }
+    for name in [SERVICE, TIMER] {
+        owned_integration(&dir.join(name), false)?;
     }
     let exe = env::current_exe()?;
     let exe = exe
@@ -382,46 +399,34 @@ fn execute() -> Result<i32> {
                 );
                 Ok(vec![])
             })?;
-            if let Some(dir) = shim_dir {
-                let path = dir.join("git");
-                if path.symlink_metadata().is_ok() {
-                    ensure!(
-                        path.symlink_metadata()?.is_symlink()
-                            && path.canonicalize()? == env::current_exe()?.canonicalize()?,
-                        "unexpected shim at {:?}",
-                        path
-                    );
-                    fs::remove_file(path)?;
-                }
-            }
+            let shim = shim_dir.map(|dir| dir.join("git"));
+            let remove_shim = shim
+                .as_deref()
+                .map(|p| owned_integration(p, true))
+                .transpose()?
+                .unwrap_or(false);
+            let mut units = Vec::new();
             if user_service {
                 let dir = unit_dir()?;
-                let names = ["cowtree-repair.timer", "cowtree-repair.service"];
-                for name in names {
+                for name in [TIMER, SERVICE] {
                     let path = dir.join(name);
-                    if path.symlink_metadata().is_ok() {
-                        ensure!(
-                            path.symlink_metadata()?.is_file()
-                                && fs::read(&path)?.starts_with(b"# Managed by cowtree\n"),
-                            "foreign unit at {:?}",
-                            path
-                        );
+                    if owned_integration(&path, false)? {
+                        units.push(path);
                     }
                 }
-                if dir.join(names[0]).try_exists()? {
-                    ensure!(
-                        Command::new("systemctl")
-                            .args(["--user", "disable", "--now", names[0]])
-                            .status()?
-                            .success(),
-                        "stop user timer before uninstalling"
-                    );
-                }
-                for name in names {
-                    let path = dir.join(name);
-                    if path.try_exists()? {
-                        fs::remove_file(path)?;
-                    }
+            }
+            if units.iter().any(|p| p.ends_with(TIMER)) {
+                ensure!(
+                    Command::new("systemctl")
+                        .args(["--user", "disable", "--now", TIMER])
+                        .status()?
+                        .success(),
+                    "stop user timer before uninstalling"
+                );
+            }
+            if !units.is_empty() {
+                for path in units {
+                    fs::remove_file(path)?;
                 }
                 ensure!(
                     Command::new("systemctl")
@@ -430,6 +435,9 @@ fn execute() -> Result<i32> {
                         .success(),
                     "reload systemd user manager"
                 );
+            }
+            if let Some(path) = shim.filter(|_| remove_shim) {
+                fs::remove_file(path)?;
             }
             json!("selected integrations removed")
         }
