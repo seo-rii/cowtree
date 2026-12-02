@@ -355,7 +355,56 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
         fs::read(f.root.join("install-calls"))?,
         b"install\ninstall\n"
     );
-    assert_eq!(f.ok(&["gc"])?["retired"][0]["workspace_id"], recovered["workspace_id"]);
+    assert_eq!(
+        f.ok(&["gc"])?["retired"][0]["workspace_id"],
+        recovered["workspace_id"]
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_ephemeral_retry_keeps_its_own_allocation_identity() -> Result<()> {
+    let f = BunProject::new()?;
+    f.enable()?;
+    let hold = f.root.join("fail-install");
+    fs::write(&hold, "")?;
+    let failed = f
+        .command(env!("CARGO_BIN_EXE_sg"))?
+        .args(["add", "provider", "--ephemeral", "--path", "../wt"])
+        .output()?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("CWT_ENVIRONMENT_FAILED"));
+    let original = f.ok(&["status", "../wt"])?;
+    assert_eq!(original[0]["ephemeral"], true);
+    fs::remove_file(hold)?;
+    let recovered = f.ok(&["prepare", "../wt"])?;
+    assert_eq!(recovered["workspace_id"], original[0]["workspace_id"]);
+    assert_eq!(
+        f.ok(&["gc"])?["retired"][0]["workspace_id"],
+        recovered["workspace_id"]
+    );
+
+    let replacement = f.ok(&["add", "--git-only", "-b", "replacement", "../wt"])?;
+    assert_eq!(replacement["ephemeral"], false);
+    assert_ne!(replacement["workspace_id"], recovered["workspace_id"]);
+    let old = format!(
+        "cowtree:{}:{}",
+        recovered["workspace_id"].as_str().unwrap(),
+        recovered["generation"]
+    );
+    let remove = f
+        .command(env!("CARGO_BIN_EXE_sg"))?
+        .args(["remove", &old])
+        .output()?;
+    assert!(
+        remove.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    assert_eq!(
+        f.ok(&["status", "../wt"])?[0]["workspace_id"],
+        replacement["workspace_id"]
+    );
     Ok(())
 }
 
