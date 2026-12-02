@@ -407,6 +407,13 @@ fn route_change_reruns_sync_only_when_readiness_is_requested() -> Result<()> {
     let worktree = f.root.join("kit");
     let sync_calls = f.root.join("sync-calls");
     assert_eq!(fs::read(&sync_calls)?, b"sync\n");
+    let generated = worktree.join(".svelte-kit/dev/+generated.svelte");
+    fs::create_dir_all(generated.parent().unwrap())?;
+    fs::write(&generated, b"ignored dev output")?;
+    assert_eq!(
+        f.ok(&["status", "../kit"])?[0]["environment_readiness"],
+        "ready"
+    );
     let routes = worktree.join("app/pages/search");
     fs::create_dir_all(&routes)?;
     fs::write(routes.join("+page.svelte"), "<h1>Search</h1>")?;
@@ -556,6 +563,37 @@ fn local_resolver_config_is_authorized_before_copy_and_survives_relocation() -> 
     assert!(!f.cowtree(&["prepare", "../next"])?.status.success());
     assert!(!next.join(".npmrc").exists());
     assert!(!next.join("UNAPPROVED").exists());
+    Ok(())
+}
+
+#[test]
+fn a_reused_linked_checkout_cannot_supply_files_for_an_old_grant() -> Result<()> {
+    let f = BunProject::new()?;
+    f.commit()?;
+    f.git(&["worktree", "add", "--detach", "../linked"])?;
+    let source = f.root.join("linked");
+    fs::write(source.join("source.private"), b"first")?;
+    let grant = f
+        .command(env!("CARGO_BIN_EXE_cowtree"))?
+        .current_dir(&source)
+        .args([
+            "enable",
+            "--preset",
+            "bun-sveltekit",
+            "--copy-local",
+            "source.private",
+        ])
+        .output()?;
+    assert!(grant.status.success(), "{grant:?}");
+    f.ok(&["add", "--detach", "../first"])?;
+    assert_eq!(fs::read(f.root.join("first/source.private"))?, b"first");
+    f.git(&["worktree", "remove", "--force", "../linked"])?;
+    f.git(&["worktree", "add", "--detach", "../linked"])?;
+    fs::write(source.join("source.private"), b"second")?;
+    let result = f.cowtree(&["add", "--detach", "../second"])?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("different worktree"));
+    assert!(!f.root.join("second/source.private").exists());
     Ok(())
 }
 

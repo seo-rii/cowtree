@@ -21,7 +21,9 @@ does not enable a previously disabled repository. When an allowlisted package
 manager configuration such as `.npmrc` is missing at the destination,
 preparation validates the proposed configuration before copying it and checks
 the live grant again before installation. Re-enabling after a move updates the
-copy source when cowtree can verify the original checkout. Supply the explicit
+copy source when cowtree can verify the original checkout. Newly granted
+linked sources carry an identity in their Git registration so a later worktree
+at the same path cannot supply the earlier grant. Supply the explicit
 `--copy-local` paths to select a different source.
 
 ## Readiness
@@ -34,7 +36,7 @@ records the generated tsconfig at the configured Kit output path. Referencing
 it from a package tsconfig or jsconfig resolves ambiguity if several old
 generated directories coexist. Custom output directories remain user data on
 removal. Source changes in the checked-out revision, each Kit package’s `src/routes` and
-`src/params`, and route entries named `+*` in custom routes directories enter
+`src/params`, and Git-visible route entries named `+*` in custom routes directories enter
 the readiness key. Missing installed direct packages or
 recorded outputs trigger preparation again. `doctor --deep` also reports
 content changes to outputs recorded as manager-owned.

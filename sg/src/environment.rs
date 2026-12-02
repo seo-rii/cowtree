@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -834,8 +834,7 @@ pub fn allow_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<(
 
 fn validate_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<Value> {
     let source = project.canonicalize()?;
-    let admin = receipt(common, &source)?;
-    let location = source.metadata()?;
+    let admin = copy_source_admin(common, &source)?;
     for path in paths {
         tree::real_parents(&source, path)?;
         ensure!(
@@ -851,39 +850,95 @@ fn validate_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<Va
         untracked(&source, path)?;
     }
     let paths = paths.iter().cloned().map(StoredPath).collect::<Vec<_>>();
-    Ok(
-        json!({"schema":1, "source":StoredPath(source), "paths":paths,
-        "primary": admin.parent() == Some(common.canonicalize()?.as_path()),
-        "directory": [location.dev(), location.ino()]}),
-    )
+    let identity =
+        source_identity(common, &admin, true)?.context("missing copy source identity")?;
+    Ok(json!({"schema":1, "source":StoredPath(source), "paths":paths, "source_id":identity}))
+}
+
+fn copy_source_admin(common: &Path, source: &Path) -> Result<PathBuf> {
+    let out = crate::git_runner::command(source)?
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "local copy source checkout is unavailable"
+    );
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::ffi::OsStr::from_bytes(
+        out.stdout
+            .strip_suffix(b"\n")
+            .context("invalid checkout root")?,
+    );
+    ensure!(
+        Path::new(root).canonicalize()? == source,
+        "local copy source is no longer the checkout root"
+    );
+    Ok(receipt(common, source)?
+        .parent()
+        .context("missing source registration")?
+        .to_owned())
+}
+
+// A linked worktree's admin basename or inode can be reused. A marker in
+// the registration follows moves and survives overlay remounts.
+fn source_identity(common: &Path, admin: &Path, create: bool) -> Result<Option<String>> {
+    if common.canonicalize()? == admin {
+        return Ok(Some("primary".into()));
+    }
+    let marker = admin.join("cowtree-copy-source-id");
+    let _guard = if create {
+        let lock = crate::journal::lock(&admin.join("cowtree-copy-source.lock"))?;
+        lock.lock()?;
+        Some(lock)
+    } else {
+        None
+    };
+    match fs::read_to_string(&marker) {
+        Ok(id) => {
+            crate::journal::checked_uuid(&id)?;
+            Ok(Some(id))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound && create => {
+            let id = Uuid::new_v4().to_string();
+            crate::journal::write(&marker, id.as_bytes())?;
+            Ok(Some(id))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn checked_copy_source(common: &Path, cfg: &Value) -> Result<PathBuf> {
+    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
+    let StoredPath(source) = serde_json::from_value(cfg["source"].clone())?;
+    let admin = copy_source_admin(common, &source)?;
+    if let Some(value) = cfg.get("source_id") {
+        let id = value.as_str().context("invalid copy source identity")?;
+        ensure!(
+            source_identity(common, &admin, false)?.as_deref() == Some(id),
+            "local copy source belongs to a different worktree; review --copy-local paths"
+        );
+    }
+    Ok(source)
 }
 
 fn refresh_copy_source(common: &Path, project: &Path, cfg: Value) -> Result<Value> {
     if cfg.is_null() {
         return Ok(cfg);
     }
-    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
-    let StoredPath(old) = serde_json::from_value(cfg["source"].clone())?;
     let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
     let paths: Vec<_> = paths.into_iter().map(|p| p.0).collect();
-    // Re-enabling from a different linked checkout must keep the original
-    // source. Bind a moved source only with evidence of its original identity.
-    let source = if old.is_dir()
-        && receipt(common, &old).is_ok()
-        && (cfg["directory"].is_null() || {
-            let meta = old.metadata()?;
-            cfg["directory"] == json!([meta.dev(), meta.ino()])
-        }) {
-        old
-    } else {
-        let root = project.canonicalize()?;
-        let meta = root.metadata()?;
-        let same_checkout = cfg["directory"] == json!([meta.dev(), meta.ino()]);
-        let relocated_primary = cfg["primary"] == true
-            && receipt(common, &root)?.parent() == Some(common.canonicalize()?.as_path());
-        ensure!(same_checkout || relocated_primary,
-            "local copy source moved; enable with the explicit --copy-local paths to select a new source");
-        root
+    // Re-enabling from a different checkout keeps the original source.
+    // A moved checkout must still have the identity saved in its grant.
+    let source = match checked_copy_source(common, &cfg) {
+        Ok(source) => source,
+        Err(error) => {
+            let root = project.canonicalize()?;
+            let id = source_identity(common, &copy_source_admin(common, &root)?, false)?;
+            ensure!(id.is_some() && cfg["source_id"].as_str() == id.as_deref(),
+                "local copy source changed ({error}); enable with explicit --copy-local paths to select a new source");
+            root
+        }
     };
     validate_local(common, &source, &paths)
 }
@@ -893,9 +948,7 @@ fn pending_configs(
     project: &Path,
     cfg: &Value,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
-    let StoredPath(source) = serde_json::from_value(cfg["source"].clone())?;
-    receipt(common, &source)?;
+    let source = checked_copy_source(common, cfg)?;
     let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
     let mut pending = BTreeMap::new();
     for StoredPath(rel) in paths {
@@ -932,10 +985,8 @@ fn local_policy(common: &Path, saved: &Value) -> Result<Value> {
 }
 
 fn copy_local(common: &Path, project: &Path, cfg: &Value) -> Result<()> {
-    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
-    let StoredPath(source) = serde_json::from_value(cfg["source"].clone())?;
+    let source = checked_copy_source(common, cfg)?;
     let source = source.as_path();
-    receipt(common, source)?;
     let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
     for StoredPath(rel) in paths {
         let rel = tree::relative(&rel)?;

@@ -610,7 +610,9 @@ pub(super) fn load_with_local_configs(
         let mut args = vec![
             "ls-files",
             "--others",
+            "--exclude-standard",
             "--exclude=node_modules/",
+            "--exclude=.svelte-kit/",
             "-z",
             "--",
         ];
