@@ -1457,6 +1457,54 @@ fn failed_checkout_status_preserves_index_hook_output_and_registration() {
     }
 }
 
+#[test]
+fn one_shot_index_hook_can_edit_files_or_leave_only_a_private_ref() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for fail_status in [false, true] {
+        let fixture = Fixture::new();
+        let hook = fixture.repo.join(".git/hooks/post-index-change");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let effect = if fail_status {
+            "git update-ref refs/worktree/from-index-hook HEAD"
+        } else {
+            "printf ready > generated"
+        };
+        fs::write(&hook, format!("#!/bin/sh\nrm -- \"$0\" && {effect}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = fixture.command();
+        if fail_status {
+            cmd.envs(git_wrapper(&fixture, FAIL_POPULATION));
+        }
+        let out = cmd
+            .args(["add", "agent/one-shot", "--path"])
+            .arg(&fixture.worktree)
+            .output()
+            .unwrap();
+        assert!(!hook.exists());
+        if fail_status {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains("CWT_RECOVERY_REQUIRED"),
+                "{stderr}"
+            );
+            assert_eq!(
+                git_stdout(
+                    &fixture.worktree,
+                    &["rev-parse", "refs/worktree/from-index-hook"]
+                ),
+                git_stdout(&fixture.worktree, &["rev-parse", "HEAD"])
+            );
+        } else {
+            success(&out);
+            assert_eq!(
+                fs::read(fixture.worktree.join("generated")).unwrap(),
+                b"ready"
+            );
+        }
+    }
+}
+
 /// The rollback of a failed allocation must not hide why it failed, and must
 /// delete the branch the allocation created even when it is named `master`.
 #[test]

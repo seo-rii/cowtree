@@ -257,7 +257,11 @@ pub(super) fn checkout_config(worktree: &Path) -> Result<Vec<u8>> {
     Ok(config.stdout)
 }
 
-pub(super) fn index_hook_possible(worktree: &Path, config: &[u8]) -> Result<bool> {
+pub(super) fn index_hook_possible(
+    worktree: &Path,
+    config: &[u8],
+    common_dir: Option<&Path>,
+) -> Result<bool> {
     let mut hook_dir = None;
     for row in config.split(|&b| b == 0) {
         let mut fields = row.splitn(2, |&b| b == b'\n');
@@ -274,21 +278,31 @@ pub(super) fn index_hook_possible(worktree: &Path, config: &[u8]) -> Result<bool
     if hook_dir.is_some_and(Path::is_relative) {
         return Ok(true);
     }
-    let file = git_output_at(
-        worktree,
-        ["rev-parse", "--git-path", "hooks/post-index-change"],
-    )?;
-    if !file.status.success() {
-        return Err(git_failure("locate post-index-change hook", &file));
-    }
-    let path = file
-        .stdout
-        .strip_suffix(b"\n")
-        .context("invalid Git hook path")?;
-    Ok(worktree
-        .join(OsStr::from_bytes(path))
-        .metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0))
+    let path = if let Some(dir) = hook_dir {
+        dir.join("post-index-change")
+    } else if let Some(common) = common_dir {
+        common.join("hooks/post-index-change")
+    } else {
+        let file = git_output_at(
+            worktree,
+            ["rev-parse", "--git-path", "hooks/post-index-change"],
+        )?;
+        if !file.status.success() {
+            return Err(git_failure("locate post-index-change hook", &file));
+        }
+        let path = file
+            .stdout
+            .strip_suffix(b"\n")
+            .context("invalid Git hook path")?;
+        worktree.join(OsStr::from_bytes(path))
+    };
+    Ok(match path.metadata() {
+        Ok(meta) => meta.is_file() && meta.mode() & 0o111 != 0,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    })
 }
 
 /// Return `commit`'s published baseline, building it first if needed.
@@ -317,7 +331,7 @@ pub(super) fn recipe_cacheable(repo: &RepoContext) -> Result<bool> {
         return Ok(false);
     }
     let config = checkout_config(&repo.top_level)?;
-    if index_hook_possible(&repo.top_level, &config)? {
+    if index_hook_possible(&repo.top_level, &config, Some(&repo.common_git_dir))? {
         return Ok(false);
     }
     for row in config.split(|&b| b == 0) {

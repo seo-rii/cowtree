@@ -662,7 +662,7 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
         );
     }
     stage(c, w, "hook_started", events)?;
-    let status = worktree::checkout_hook::run(&c.git, &invoking, &w.path, &head)?;
+    let status = worktree::checkout_hook::run(&c.git, &invoking, &w.path, Some(&head))?;
     if status != 0 {
         w.git_readiness = "hook_failed".into();
         stage(c, w, "hook_failed", events)?;

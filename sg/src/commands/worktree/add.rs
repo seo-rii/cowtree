@@ -688,12 +688,14 @@ pub(super) fn allocate_git_worktree(
     // index is built first and the cone configured after it, which is the
     // order in which `sparse-checkout set` materializes the cone itself.
     register_worktree(repo, branch, target, base, kind)?;
-    if let Err(error) = populate_git(target, sparse) {
-        if !safe_native_rollback(target, base).unwrap_or(false) {
-            return Err(error.context(format!(
-                "CWT_RECOVERY_REQUIRED: preserved registered worktree at {} because checkout or hook changes could not be ruled out",
-                target.display()
-            )));
+    let preserve = || {
+        format!("CWT_RECOVERY_REQUIRED: preserved registered worktree at {} because an index hook may have changed it", target.display())
+    };
+    let hook_may_edit =
+        destination_index_hook(target, Some(&repo.common_git_dir)).with_context(preserve)?;
+    if let Err(error) = populate_git(target, sparse, hook_may_edit) {
+        if hook_may_edit {
+            return Err(error.context(preserve()));
         }
         return Err(rolled_back(
             repo,
@@ -706,7 +708,12 @@ pub(super) fn allocate_git_worktree(
     finish_checkout(repo, target)
 }
 
-fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
+/// Capture the destination's hook configuration before Git writes the index.
+fn destination_index_hook(target: &Path, common_dir: Option<&Path>) -> Result<bool> {
+    cow::index_hook_possible(target, &cow::checkout_config(target)?, common_dir)
+}
+
+fn populate_git(target: &Path, sparse: &[String], hook_may_edit: bool) -> Result<()> {
     if sparse.is_empty() {
         run_git_at(
             target,
@@ -719,27 +726,7 @@ fn populate_git(target: &Path, sparse: &[String]) -> Result<()> {
         reapply_sparse(target)?;
         run_git_at(target, ["checkout", "--", "."]).context("materialize in-cone files")?;
     }
-    verify_checkout_status(target, true)
-}
-
-/// A hook may change its own configuration, stage changes, commit, or write
-/// ignored files. Recheck the contents before a forced rollback, even if no
-/// hook is currently discoverable. Inspection failure preserves the worktree.
-fn safe_native_rollback(target: &Path, base: &str) -> Result<bool> {
-    if cow::index_hook_possible(target, &cow::checkout_config(target)?)?
-        || git_path_output(target, ["rev-parse", "HEAD"])? != base
-    {
-        return Ok(false);
-    }
-    let files = git_output_at(
-        target,
-        ["ls-files", "--others", "--modified", "--deleted", "-z"],
-    )?;
-    if !files.status.success() || !files.stdout.is_empty() {
-        return Ok(false);
-    }
-    let index = git_output_at(target, ["diff-index", "--cached", "--quiet", base, "--"])?;
-    Ok(index.status.success())
+    verify_checkout_status(target, hook_may_edit)
 }
 
 fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
@@ -753,8 +740,7 @@ fn finish_checkout(repo: &RepoContext, target: &Path) -> Result<()> {
 }
 
 fn run_post_checkout_hook(repo: &RepoContext, target: &Path) -> Result<()> {
-    let head = git_path_output(target, ["rev-parse", "HEAD"])?;
-    let status = super::checkout_hook::run(&repo.git, &repo.top_level, target, &head)?;
+    let status = super::checkout_hook::run(&repo.git, &repo.top_level, target, None)?;
     anyhow::ensure!(
         status == 0,
         "post-checkout hook exited with status {status}"
@@ -970,7 +956,7 @@ pub(crate) fn materialize_with_dependencies(
         target.display()
     );
     if requested == "git-checkout" {
-        populate_git(target, &[])?;
+        populate_git(target, &[], destination_index_hook(target, None)?)?;
         return Ok(requested.to_owned());
     }
     let repo = discover_repo(target)?;
@@ -979,7 +965,11 @@ pub(crate) fn materialize_with_dependencies(
         || (requested == "overlay"
             && !overlay_source_compatible(target, target, Some(actual.as_ref()))?)
     {
-        populate_git(target, &[])?;
+        populate_git(
+            target,
+            &[],
+            destination_index_hook(target, Some(&repo.common_git_dir))?,
+        )?;
         return Ok("git-checkout".into());
     }
     match requested {
@@ -1036,7 +1026,7 @@ fn ensure_clean(worktree: &Path) -> Result<()> {
     verify_checkout_status(worktree, false)
 }
 
-fn verify_checkout_status(worktree: &Path, native_checkout: bool) -> Result<()> {
+fn verify_checkout_status(worktree: &Path, hook_may_edit: bool) -> Result<()> {
     // Verification must not refresh the index and trigger another user hook.
     let output = git_command_at(worktree)?
         .args(["status", "--porcelain"])
@@ -1045,11 +1035,7 @@ fn verify_checkout_status(worktree: &Path, native_checkout: bool) -> Result<()> 
     if !output.status.success() {
         return Err(git_failure("git status --porcelain", &output));
     }
-    if !output.stdout.is_empty() {
-        if native_checkout && cow::index_hook_possible(worktree, &cow::checkout_config(worktree)?)?
-        {
-            return Ok(());
-        }
+    if !hook_may_edit && !output.stdout.is_empty() {
         bail!(
             "populated worktree does not match its index:\n{}",
             String::from_utf8_lossy(&output.stdout)

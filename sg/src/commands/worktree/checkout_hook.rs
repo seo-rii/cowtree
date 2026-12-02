@@ -10,7 +10,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Execute each configured hook in Git's order followed by the hook file.
-pub(crate) fn run(git: &GitRunner, invoking: &Path, destination: &Path, head: &str) -> Result<i32> {
+pub(crate) fn run(
+    git: &GitRunner,
+    invoking: &Path,
+    destination: &Path,
+    head: Option<&str>,
+) -> Result<i32> {
     let mut programs = Vec::new();
     let config = git
         .command(invoking)
@@ -97,6 +102,19 @@ pub(crate) fn run(git: &GitRunner, invoking: &Path, destination: &Path, head: &s
     if programs.is_empty() {
         return Ok(0);
     }
+    let resolved_head;
+    let head = match head {
+        Some(head) => head,
+        None => {
+            let output = git
+                .command(destination)
+                .args(["rev-parse", "HEAD"])
+                .output()?;
+            ensure!(output.status.success(), "cannot resolve checkout HEAD");
+            resolved_head = String::from_utf8(output.stdout)?;
+            resolved_head.trim_end()
+        }
+    };
     let prefix = git
         .command(invoking)
         .args(["rev-parse", "--show-prefix"])
