@@ -67,6 +67,11 @@ Git exit status. Aliases, libgit2 and absolute calls to the system Git are
 outside the interception contract. Deactivating creation with `cowtree disable`
 keeps the lifecycle checks on already managed worktrees.
 
+For lock, unlock and remove, Git first checks for a unique suffix of a
+registered path using the operand as spelled. If the suffix is missing or
+ambiguous it resolves the operand from the invoking directory. The shim uses
+this order when a local symlink and a worktree name overlap.
+
 Git's branch inference and unique suffix syntax for worktree arguments are
 documented in the [Git worktree manual](https://git-scm.com/docs/git-worktree).
 See the [Git CLI manual](https://git-scm.com/docs/git) for global options.

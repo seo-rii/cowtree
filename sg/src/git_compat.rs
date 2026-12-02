@@ -144,14 +144,6 @@ fn registered_target(
     selectors: &[OsString],
     arg: &OsStr,
 ) -> Result<Option<PathBuf>> {
-    let explicit = ctx.cwd.join(arg);
-    if engine::managed(ctx, &explicit)? {
-        return Ok(Some(explicit));
-    }
-    if Path::new(arg).is_absolute() {
-        return Ok(None);
-    }
-    // Git also accepts any unique trailing sequence of path components.
     let output = ctx
         .command()
         .args(selectors)
@@ -161,15 +153,73 @@ fn registered_target(
         output.status.success(),
         "CWT_RECOVERY_REQUIRED: could not inspect Git's worktree registrations"
     );
-    let mut candidates = output
+    let case = ctx
+        .command()
+        .args(selectors)
+        .args([
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignoreCase",
+        ])
+        .output()?;
+    ensure!(
+        case.status.success(),
+        "cannot read Git's path comparison setting"
+    );
+    let same = |a: &[u8], b: &[u8]| {
+        if case.stdout == b"true\n" {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let paths = output
         .stdout
         .split(|&byte| byte == 0)
-        .filter_map(|line| line.strip_prefix(b"worktree "))
-        .map(|path| Path::new(OsStr::from_bytes(path)))
-        .filter(|path| path.ends_with(arg));
-    if let Some(path) = candidates.next() {
-        if candidates.next().is_none() && engine::managed(ctx, path)? {
-            return Ok(Some(path.to_owned()));
+        .filter_map(|line| line.strip_prefix(b"worktree "));
+    let suffix = arg.as_bytes();
+    // Git first compares the exact spelling of a unique suffix, including
+    // repeated separators, dots and trailing slashes, before resolving links.
+    let mut matches = paths.clone().filter(|path| {
+        !suffix.is_empty()
+            && path.len().checked_sub(suffix.len()).is_some_and(|start| {
+                (start == 0 || path[start - 1] == b'/') && same(&path[start..], suffix)
+            })
+    });
+    let selected = match (matches.next(), matches.next()) {
+        (Some(path), None) => Some(PathBuf::from(OsStr::from_bytes(path))),
+        _ => {
+            // Use Git's realpath rules, including dangling symlinks, missing
+            // final components, and the difference between "dir" and "dir/".
+            let path = ctx
+                .command()
+                .arg("--git-dir")
+                .arg(&ctx.common_dir)
+                .arg("--work-tree")
+                .arg(arg)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()?;
+            if !path.status.success() {
+                return Ok(None);
+            }
+            let explicit = path
+                .stdout
+                .strip_suffix(b"\n")
+                .context("invalid Git worktree path")?;
+            paths
+                .map(|bytes| Path::new(OsStr::from_bytes(bytes)))
+                .find(|path| {
+                    let registered = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                    same(registered.as_os_str().as_bytes(), explicit)
+                })
+                .map(Path::to_owned)
+        }
+    };
+    if let Some(path) = selected {
+        if engine::managed(ctx, &path)? {
+            return Ok(Some(path));
         }
     }
     Ok(None)

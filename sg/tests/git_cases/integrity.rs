@@ -280,3 +280,72 @@ fn hook_discovery_respects_the_callers_execute_permission() {
         f.root.join("mode1/hook-ran").exists()
     );
 }
+
+#[test]
+fn lifecycle_operands_use_gits_raw_suffix_before_filesystem_resolution() {
+    let f = Fixture::new();
+    f.configure();
+    for path in ["../one", "../two", "../a/duplicate", "../b/duplicate"] {
+        ok(f.shim().args(["worktree", "add", "--detach", path]));
+    }
+    symlink("../one", f.repo.join("two")).unwrap();
+    symlink("../b/duplicate", f.repo.join("duplicate")).unwrap();
+    let status = |path: &str| {
+        let list = ok(f
+            .cmd(env!("CARGO_BIN_EXE_cowtree"))
+            .args(["--json", "status", path]));
+        serde_json::from_slice::<serde_json::Value>(&list.stdout).unwrap()[0].clone()
+    };
+    for (operand, target) in [
+        ("two", "../two"),
+        ("./two", "../one"),
+        ("two/", "../one"),
+        ("duplicate", "../b/duplicate"),
+        ("a/duplicate", "../a/duplicate"),
+    ] {
+        let native = f
+            .cmd(&f.original)
+            .args(["worktree", "lock", operand])
+            .output()
+            .unwrap();
+        let state = status(target);
+        assert!(String::from_utf8_lossy(&native.stderr)
+            .contains(state["workspace_id"].as_str().unwrap()));
+        ok(f.shim()
+            .args(["worktree", "lock", "--reason", operand, operand]));
+        assert_eq!(status(target)["user_lock_reason"], operand);
+        ok(f.shim().args(["worktree", "unlock", operand]));
+    }
+    for arg in ["one/", "a//duplicate", "a/./duplicate", "missing/../one"] {
+        let native = f
+            .cmd(&f.original)
+            .args(["worktree", "lock", arg])
+            .output()
+            .unwrap();
+        let shim = f.shim().args(["worktree", "lock", arg]).output().unwrap();
+        assert!(!native.status.success());
+        assert_eq!(
+            (shim.status.code(), shim.stderr),
+            (native.status.code(), native.stderr)
+        );
+    }
+    f.git(["config", "core.ignoreCase", "true"]);
+    for op in ["TWO", "../a/DUPLICATE"] {
+        ok(f.shim()
+            .args(["worktree", "lock", "--reason", "folded", op]));
+    }
+    assert_eq!(status("../two")["user_lock_reason"], "folded");
+    assert_eq!(status("../a/duplicate")["user_lock_reason"], "folded");
+
+    // A unique unmanaged suffix wins even when the local spelling resolves
+    // to a managed path.
+    f.git(["worktree", "add", "--detach", "../unmanaged"]);
+    symlink("../one", f.repo.join("unmanaged")).unwrap();
+    ok(f.shim()
+        .args(["worktree", "lock", "--reason", "native", "unmanaged"]));
+    assert!(status("../one")["user_lock_reason"].is_null());
+    assert_eq!(
+        fs::read(f.repo.join(".git/worktrees/unmanaged/locked")).unwrap(),
+        b"native\n"
+    );
+}
