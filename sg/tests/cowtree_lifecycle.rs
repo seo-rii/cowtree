@@ -802,7 +802,18 @@ fn legacy_archive_migration_preserves_a_new_registered_checkout_at_the_archive_p
     report(&root, &["add", "-b", "old", "../wt"]);
     let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
     fs::rename(&archived, root.0.join("original-archive")).unwrap();
-    git(&repo, &["worktree", "add", "-b", "new", "../wt"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-b",
+            "new",
+            "../wt",
+        ],
+    );
     git(
         &repo,
         &["worktree", "move", "../wt", archived.to_str().unwrap()],
