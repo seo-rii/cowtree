@@ -40,6 +40,15 @@ pub struct CreatePlan {
     pub destination: PathBuf,
     pub backend: String,
     backend_request: Option<String>,
+    ephemeral: bool,
+}
+
+impl CreatePlan {
+    /// Record eligibility for automatic retirement in the initial intent.
+    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
+        self
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -57,6 +66,8 @@ pub struct WorkspaceHandle {
     #[serde(default, with = "journal::path", skip_serializing_if = "empty_path")]
     pub hook_invocation_cwd: PathBuf,
     pub backend: String,
+    #[serde(default)]
+    pub backend_required: bool,
     pub lifecycle: String,
     pub git_readiness: String,
     pub environment_readiness: String,
@@ -421,7 +432,7 @@ pub fn plan_create(c: &GitContext, request: CreateRequest) -> Result<CreatePlan>
                 &c.cwd,
                 &destination,
                 backend_request.as_deref().unwrap_or("auto"),
-                git_compat::add_operands(&request.args).and_then(|(_, start)| start),
+                git_compat::checkout_start(c, &request.args)?.as_deref(),
             )?
         } else {
             ensure!(
@@ -438,6 +449,7 @@ pub fn plan_create(c: &GitContext, request: CreateRequest) -> Result<CreatePlan>
         destination,
         backend: backend.into(),
         backend_request,
+        ephemeral: false,
     })
 }
 
@@ -466,12 +478,13 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
         schema: 1,
         workspace_id: id,
         generation: 1,
-        ephemeral: false,
+        ephemeral: plan.ephemeral,
         repo_id,
         path,
         git_admin_dir: PathBuf::new(),
         hook_invocation_cwd: c.cwd.clone(),
         backend: plan.backend,
+        backend_required: plan.backend_request.is_some(),
         lifecycle: String::new(),
         git_readiness: "pending".into(),
         environment_readiness: "pending".into(),
@@ -555,6 +568,25 @@ fn adopt_registration(
     stage(c, w, "git_registered", events)
 }
 
+/// An unavailable checkout can be released without converting a mount only
+/// while its Git registration is intact and no managed layer was acquired.
+fn verify_unmaterialized(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    verify_registration(c, w)?;
+    ensure!(
+        w.source_snapshot.is_none()
+            && w.dependency_lower.is_none()
+            && [
+                "simgit-overlay",
+                "cowtree-source",
+                "cowtree-dependency-lower"
+            ]
+            .iter()
+            .all(|name| missing_entry(&w.git_admin_dir.join(name)).unwrap_or(false)),
+        "CWT_RECOVERY_REQUIRED registered checkout already owns materialization state"
+    );
+    Ok(())
+}
+
 fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSink) -> Result<()> {
     verify_registration(c, w)?;
     ensure!(
@@ -571,6 +603,28 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
             "CWT_RECOVERY_REQUIRED partial checkout retained at {}",
             w.path.display()
         );
+        if w.backend != "git-checkout"
+            && !worktree::registered_source_compatible(
+                &w.path,
+                &w.backend,
+                w.head_at_creation
+                    .as_deref()
+                    .context("missing registered HEAD")?,
+            )?
+        {
+            if w.backend_required {
+                verify_unmaterialized(c, w)?;
+                stage(c, w, "backend_unavailable", events)?;
+                bail!("CWT_CAPABILITY_UNAVAILABLE: {} cannot materialize the registered HEAD at {:?}; set workspace.backend to git-checkout and run cowtree repair, or run cowtree eject to retain the unpopulated registration", w.backend, w.path);
+            }
+            let reason = format!(
+                "registered checkout requires native Git instead of {}",
+                w.backend
+            );
+            eprintln!("cowtree: {reason}");
+            w.degraded_reason = Some(reason);
+            w.backend = "git-checkout".into();
+        }
         stage(c, w, "materializing", events)?;
         if w.backend == "git-checkout" {
             success(
@@ -600,11 +654,24 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
                 )?;
                 stage(c, w, "mount_requested", events)?;
             }
-            w.backend = if let Some((_, layer)) = &lower {
-                worktree::materialize_with_dependencies(&w.path, &w.backend, Some(layer))?
-            } else {
-                worktree::materialize_registered(&w.path, &w.backend)?
-            };
+            let selected = worktree::materialize_registered(
+                &w.path,
+                &w.backend,
+                w.head_at_creation
+                    .as_deref()
+                    .context("missing registered HEAD")?,
+                lower.as_ref().map(|(_, path)| path.as_path()),
+                w.backend_required,
+            )?;
+            if selected != w.backend {
+                let reason = format!(
+                    "{} unavailable for registered checkout; using {selected}",
+                    w.backend
+                );
+                eprintln!("cowtree: {reason}");
+                w.degraded_reason = Some(reason);
+                w.backend = selected;
+            }
         }
         if w.backend != "overlay" {
             if let Some(key) = w.dependency_lower.take() {
@@ -619,7 +686,6 @@ fn complete_create(c: &GitContext, w: &mut WorkspaceHandle, events: &dyn EventSi
                 {
                     fs::remove_file(w.git_admin_dir.join("cowtree-dependency-lower"))?;
                 }
-                w.degraded_reason = Some("mount rejected; registered checkout retained".into());
             }
         }
         w.source_snapshot = fs::read_to_string(w.git_admin_dir.join("cowtree-source"))

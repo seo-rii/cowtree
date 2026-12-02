@@ -46,6 +46,43 @@ pub(crate) fn add_operands(argv: &[OsString]) -> Option<(&OsStr, Option<&OsStr>)
     Some((positional[0], start))
 }
 
+/// A hint for source inspection only. Git still decides which branch to
+/// register; remote inference and refs changing after planning are checked
+/// against the actual registered HEAD before any files are materialized.
+pub(crate) fn checkout_start(c: &GitContext, args: &[OsString]) -> Result<Option<OsString>> {
+    let (path, start) = add_operands(args).context("unsupported add operands")?;
+    if let Some(start) = start {
+        return Ok(Some(start.to_owned()));
+    }
+    let Some(name) = Path::new(path).file_name() else {
+        return Ok(None);
+    };
+    let mut local = OsString::from("refs/heads/");
+    local.push(name);
+    let exists = c
+        .command()
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(&local)
+        .status()?;
+    if exists.success() {
+        return Ok(Some(local));
+    }
+    let guess = c
+        .command()
+        .args([
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "worktree.guessRemote",
+        ])
+        .output()?;
+    if exists.code() == Some(1) && guess.status.success() && guess.stdout == b"false\n" {
+        return Ok(Some("HEAD".into()));
+    }
+    Ok(None)
+}
+
 struct Invocation {
     cwd: PathBuf,
     config: Vec<OsString>,

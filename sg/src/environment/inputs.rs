@@ -9,9 +9,10 @@ use std::{
     env,
     ffi::{CString, OsStr, OsString},
     fs,
+    io::Write,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 pub(super) struct Inputs {
@@ -187,6 +188,70 @@ fn has_config(path: &Path) -> Result<bool> {
     }
 }
 
+// Git's pathspec glob does not implement Bun's brace alternatives. Match such
+// declarations with the installed Bun on data from Git, outside the checkout.
+// The probe neither traverses paths from patterns nor loads project code.
+fn check_bun_globs(
+    project: &Path,
+    bun: &Path,
+    patterns: &[&str],
+    locked: &std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
+    let mut candidates = Vec::new();
+    for manifest in files(
+        project,
+        &[
+            "ls-files",
+            "-co",
+            "--exclude=node_modules/",
+            "-z",
+            "--",
+            ":(glob)**/package.json",
+        ],
+    )? {
+        let dir = manifest.parent().unwrap();
+        if !locked.contains(dir) && project.join(&manifest).is_file() {
+            // Bun's glob API takes JS strings. The conversion is only used
+            // for matching; all filesystem access uses the original path.
+            candidates.push(dir.to_string_lossy().into_owned());
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    const CHECK: &str = r#"const [patterns, dirs] = JSON.parse(await Bun.stdin.text());
+        const include = [], exclude = [];
+        for (const p of patterns) {
+            const negative = p.startsWith("!");
+            const glob = new Bun.Glob((negative ? p.slice(1) : p).replace(/^(?:\.\/)+|\/+$/g, ""));
+            (negative ? exclude : include).push(glob);
+        }
+        console.log(JSON.stringify(dirs.find(d => include.some(g => g.match(d)) && !exclude.some(g => g.match(d))) ?? null));"#;
+    let mut child = Command::new(bun)
+        .env_clear()
+        .envs(base_env())
+        .current_dir("/")
+        .args(["--no-env-file", "--config=/dev/null", "-e", CHECK])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("missing Bun probe input")?;
+    let data = serde_json::to_vec(&(patterns, candidates))?;
+    let written = stdin.write_all(&data);
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "could not match declared Bun workspaces"
+    );
+    written?;
+    let extra: Option<String> = serde_json::from_slice(&out.stdout)?;
+    if let Some(dir) = extra {
+        bail!("workspace {dir}/package.json is missing from the frozen lockfile");
+    }
+    Ok(())
+}
+
 pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
     load_with_local_configs(common, project, &BTreeMap::new())
 }
@@ -291,9 +356,16 @@ pub(super) fn load_with_local_configs(
             .as_array()
             .or_else(|| declared["packages"].as_array())
             .context("invalid workspace definition")?;
+        let patterns = patterns
+            .iter()
+            .map(|value| value.as_str().context("invalid workspace pattern"))
+            .collect::<Result<Vec<_>>>()?;
+        let uses_braces = patterns.iter().any(|pattern| pattern.contains(['{', '}']));
+        if uses_braces {
+            check_bun_globs(&project, &bun, &patterns, &workspaces)?;
+        }
         let mut args = vec![];
-        for value in patterns {
-            let pattern = value.as_str().context("invalid workspace pattern")?;
+        for pattern in patterns.into_iter().filter(|_| !uses_braces) {
             let (magic, pattern) = pattern
                 .strip_prefix('!')
                 .map_or(("glob", pattern), |p| ("exclude,glob", p));
@@ -575,6 +647,39 @@ pub(super) fn load_with_local_configs(
     let mut ready = Sha256::new();
     tree::field(&mut ready, key.as_bytes());
     if !kits.is_empty() {
+        // Kit emits declarations for environment names (including private
+        // names and configurable prefixes). Values never enter this key.
+        let names: std::collections::BTreeSet<_> = env::vars_os().map(|(name, _)| name).collect();
+        for name in names {
+            tree::field(&mut ready, name.as_os_str().as_bytes());
+        }
+        // Sync uses Vite development mode. kit.env.dir may select a nested
+        // directory, including locally ignored files. Observe metadata only.
+        for rel in files(
+            &project,
+            &[
+                "ls-files",
+                "-co",
+                "--exclude=node_modules/",
+                "-z",
+                "--",
+                ":(glob)**/.env",
+                ":(glob)**/.env.local",
+                ":(glob)**/.env.development",
+                ":(glob)**/.env.development.local",
+            ],
+        )? {
+            match project.join(&rel).symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    tree::field(&mut ready, rel.as_os_str().as_bytes());
+                    tree::field(&mut ready, &meta.ctime().to_le_bytes());
+                    tree::field(&mut ready, &meta.ctime_nsec().to_le_bytes());
+                }
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
         // SvelteKit's generated types depend on the checked-out route layout.
         // Keep checkout identity out of the reusable dependency snapshot key.
         let head = crate::git_runner::command(&project)?
@@ -586,6 +691,47 @@ pub(super) fn load_with_local_configs(
         // routes directory. This also covers custom page extensions without
         // evaluating the project's JS configuration during a status query.
         let mut paths = vec![":(glob)**/+*".to_owned()];
+        // The matcher directory and module extensions are configurable. A
+        // route segment [name=matcher] names the source to observe without
+        // executing configuration on a status query.
+        let routes = files(
+            &project,
+            &[
+                "ls-files",
+                "-co",
+                "--exclude-standard",
+                "--exclude=node_modules/",
+                "--exclude=.svelte-kit/",
+                "-z",
+                "--",
+                ":(glob)**/+*",
+            ],
+        )?;
+        let mut matchers = std::collections::BTreeSet::new();
+        for route in &routes {
+            for part in route.components() {
+                let Some(name) = part.as_os_str().to_str() else {
+                    continue;
+                };
+                for segment in name.split('[').skip(1) {
+                    let Some((_, matcher)) = segment
+                        .split(']')
+                        .next()
+                        .and_then(|param| param.split_once('='))
+                    else {
+                        continue;
+                    };
+                    if !matcher.is_empty()
+                        && matcher
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        matchers.insert(format!(":(glob)**/{matcher}.*"));
+                    }
+                }
+            }
+        }
+        paths.extend(matchers);
         for kit in &kits {
             for dir in ["src/routes", "src/params"] {
                 paths.push(format!(":(glob){}/**", kit.join(dir).display()));

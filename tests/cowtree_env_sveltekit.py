@@ -60,11 +60,20 @@ def exercise(binary, root, custom_out_dir=False):
         files["src/env-check.ts"] = "export {PUBLIC_COWTREE_FIXTURE} from '$env/static/public';"
         routes = "app/pages"
         files[routes + "/+page.svelte"] = files.pop("src/routes/+page.svelte")
-        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages"}}};'
+        files["svelte.config.js"] = 'export default {kit:{outDir:"custom-kit",files:{routes:"app/pages",params:"app/matchers"}}};'
+        # Kit 2.48 does not add a customized matcher directory to Vite's
+        # serving allowlist. The client imports this module during hydration.
+        files["vite.config.js"] = (
+            "import {sveltekit} from '@sveltejs/kit/vite'; import {fileURLToPath} from 'node:url'; "
+            "export default {plugins:[sveltekit()],server:{fs:{allow:[fileURLToPath(new URL('./app/matchers',import.meta.url))]}}};"
+        )
         files["tsconfig.json"] = files["tsconfig.json"].replace(".svelte-kit", "custom-kit")
-        files[".gitignore"] += "custom-kit\n"
-        files["src/params/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
+        files[".gitignore"] += "custom-kit\n.env.*.local\n"
+        files["app/matchers/count.ts"] = "export const match = (s: string) => /^[0-9]+$/.test(s);"
         files[routes + "/[n=count]/+page.svelte"] = "<p>Number</p>"
+        files[routes + "/[n=count]/+page.ts"] = (
+            "import type {PageLoad} from './$types'; export const load: PageLoad = () => ({n: 1});"
+        )
     for rel, value in files.items():
         path = project / rel
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -117,6 +126,21 @@ def exercise(binary, root, custom_out_dir=False):
         run(binary, "prepare", target)
         assert ambient.is_file()
         run(tsc, "--noEmit", cwd=target)
+        env["PUBLIC_COWTREE_NEW"] = "ordinary"
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        run(binary, "prepare", target)
+        assert "export const PUBLIC_COWTREE_NEW" in ambient.read_text()
+        env["PUBLIC_COWTREE_NEW"] = "new value of the same type"
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "ready"
+        del env["PUBLIC_COWTREE_NEW"]
+        local_env = target / ".env.development.local"
+        local_env.write_text("PUBLIC_COWTREE_MODE_LOCAL=example\n")
+        run(binary, "prepare", target)
+        assert "export const PUBLIC_COWTREE_MODE_LOCAL" in ambient.read_text()
+        assert "export const PUBLIC_COWTREE_NEW" not in ambient.read_text()
+        local_env.unlink()
+        run(binary, "prepare", target)
+        assert "export const PUBLIC_COWTREE_MODE_LOCAL" not in ambient.read_text()
         shop = target / routes / "shop" / "+page.svelte"
         shop.parent.mkdir()
         shop.write_text("<h1>Shop</h1>")
@@ -128,12 +152,76 @@ def exercise(binary, root, custom_out_dir=False):
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         run(binary, "prepare", target)
         assert shop_types.is_file()
-        matcher = target / "src/params/count.ts"
+        # Kit may also discover an added route in an already running dev
+        # session, before the next managed prepare sees its new declaration.
+        editor_route = target / routes / "editor" / "+page.svelte"
+        editor_route.parent.mkdir()
+        editor_route.write_text("<p>Editor</p>")
+        run(target / "node_modules/.bin/svelte-kit", "sync", cwd=target)
+        editor_types = target / "custom-kit/types" / routes / "editor/$types.d.ts"
+        assert editor_types.is_file()
+        run(binary, "prepare", target)
+        assert editor_types.is_file()
+        proxy = target / "custom-kit/types" / routes / "[n=count]/proxy+page.ts"
+        assert "import('./proxy+page.js')" in (proxy.parent / "$types.d.ts").read_text()
+        user_file = proxy.parent / "proxy+notes.ts"
+        # Kit can rewrite an entire route even while all files in its
+        # previous receipt still exist. Exercise in-place edits and a move.
+        route_source = target / routes / "[n=count]"
+        page = route_source / "+page.ts"
+        user_file.write_text("// private notes")
+        page.write_text(page.read_text() + "\n// changed route input")
+        refused = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert refused.returncode and b"proxy+notes.ts" in refused.stderr
+        assert user_file.read_text() == "// private notes" and proxy.is_file()
+        moved = route_source.with_name("changed-route")
+        shutil.move(route_source, moved)
+        refused = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert refused.returncode and b"proxy+notes.ts" in refused.stderr
+        assert user_file.read_text() == "// private notes" and proxy.is_file()
+        shutil.move(moved, route_source)
+        user_file.unlink()
+        run(binary, "prepare", target)
+        user_file.write_text("// private notes")
+        proxy.unlink()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
+        preserve = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+        assert preserve.returncode and b"proxy+notes.ts" in preserve.stderr
+        assert user_file.read_text() == "// private notes"
+        user_file.rename(target / "saved-notes.ts")
+        run(binary, "prepare", target)
+        assert proxy.is_file()
+        assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "ready"
+        run(tsc, "--noEmit", cwd=target)
+        # Layout 3 recorded $types.d.ts but omitted its load proxy.
+        admin = Path(run("git", "rev-parse", "--absolute-git-dir", cwd=target).strip())
+        receipt = admin / "cowtree-environment.json"
+        def legacy_receipt():
+            saved = json.loads(receipt.read_text())
+            saved["layout"] = 3
+            saved["required_files"].remove(str(proxy.relative_to(target)))
+            receipt.write_text(json.dumps(saved))
+        legacy_receipt()
+        run(binary, "prepare", target)
+        assert json.loads(receipt.read_text())["layout"] == 4
+        for layout in (3, 4):
+            if layout == 3:
+                legacy_receipt()
+            proxy.unlink()
+            (target / "custom-kit/types/route_meta_data.json").unlink()
+            user_file.write_text("// preserve across repair")
+            protect = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
+            assert protect.returncode and b"proxy+notes.ts" in protect.stderr
+            assert user_file.read_text() == "// preserve across repair" and not proxy.exists()
+            user_file.unlink()
+            run(binary, "prepare", target)
+            assert proxy.is_file() and json.loads(receipt.read_text())["layout"] == 4
+        matcher = target / "app/matchers/count.ts"
         matcher.unlink()
         assert json.loads(run(binary, "--json", "status", target))[0]["environment_readiness"] == "stale"
         failed = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
         assert failed.returncode and b"CWT_ENVIRONMENT_FAILED" in failed.stderr
-        matcher.write_text(files["src/params/count.ts"])
+        matcher.write_text(files["app/matchers/count.ts"])
         run(binary, "prepare", target)
         run("bun", "run", "check", cwd=target)
     return observations

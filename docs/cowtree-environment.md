@@ -16,11 +16,14 @@ Its parent directories must exist in both checkouts. Destination files retain
 their own edits on subsequent prepares. Copied local files have mode 0600 and
 remain protected on removal. The copy allowlist lives under the common Git
 directory and applies to this clone. Changing the allowlist invalidates ready
-environments so the next prepare can copy newly granted files. A failed grant
+environments so the next prepare can copy newly granted files. Prepare also restores missing destination
+copies and preserves edited regular files. A failed grant
 does not enable a previously disabled repository. When an allowlisted package
 manager configuration such as `.npmrc` is missing at the destination,
 preparation validates the proposed configuration before copying it and checks
-the live grant again before installation. Re-enabling after a move updates the
+the live grant again before installation. Enabling the same preset from another
+checkout uses the retained source for missing resolver files. A conflicting
+local resolver file must be reconciled before replacing the grant. Re-enabling after a move updates the
 copy source when cowtree can verify the original checkout. Newly granted
 linked sources carry an identity in their Git registration so a later worktree
 at the same path cannot supply the earlier grant. Supply the explicit
@@ -30,15 +33,18 @@ at the same path cannot supply the earlier grant. Supply the explicit
 
 The adapter installs with `bun install --frozen-lockfile --backend copyfile`.
 It runs the installed `@sveltejs/kit` executable with `sync` in each package
-that depends on Kit, and verifies its generated tsconfig, ambient declarations and per-route
-`$types.d.ts` files. Bundle outputs,
+that depends on Kit. It verifies the generated tsconfig, ambient declarations,
+per-route `$types.d.ts` files and the load proxies those declarations import. Bundle outputs,
 route types and local configuration stay in the destination. The adapter
 records the generated tsconfig at the configured Kit output path. Referencing
 it from a package tsconfig or jsconfig resolves ambiguity if several old
 generated directories coexist. Custom output directories remain user data on
 removal. Source changes in the checked-out revision, each Kit package’s `src/routes` and
 `src/params`, and Git-visible route entries named `+*` in custom routes directories enter
-the readiness key. Missing installed direct packages or
+the readiness key. Named route matchers, process environment names, and local
+development-mode dotenv files also participate. A missing type proxy may require
+a full Kit type regeneration. If that would discard an unrecognized file, prepare
+reports its path so the user can preserve it. Missing installed direct packages or
 recorded outputs trigger preparation again. `doctor --deep` also reports
 content changes to outputs recorded as manager-owned.
 
@@ -72,7 +78,7 @@ probes exercise their selected platform binaries. Other native builds and
 trusted install scripts use a workspace-local install. Custom package
 configuration and environment files also take the private path. File and
 external link dependencies require a separate adapter. Text Bun locks support
-workspace layouts. Binary Bun locks support a private root-package install.
+workspace layouts, including brace alternatives in declared patterns. Binary Bun locks support a private root-package install.
 
 A per-key OS lock serializes builders. Two per-user installation slots bound
 concurrent Bun installs across repositories. Installer processes inherit the

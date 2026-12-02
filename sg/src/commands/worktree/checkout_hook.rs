@@ -126,6 +126,22 @@ pub(crate) fn run(
             .strip_suffix(b"\n")
             .context("invalid Git hook prefix")?,
     );
+    // Git's setup_path exports its helper directory and prepends its absolute
+    // spelling to PATH before dispatching the worktree builtin.
+    let exec_path = git.command(invoking).arg("--exec-path").output()?;
+    ensure!(
+        exec_path.status.success(),
+        "cannot determine Git helper directory"
+    );
+    let exec_path = OsStr::from_bytes(
+        exec_path
+            .stdout
+            .strip_suffix(b"\n")
+            .context("invalid Git helper path")?,
+    );
+    let mut path = invoking.join(exec_path).into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()));
     let invoke = |cmd: &mut Command| -> Result<std::io::Result<std::process::ExitStatus>> {
         git.hook_environment(cmd)?;
         let out = std::io::stderr().as_fd().try_clone_to_owned()?;
@@ -135,6 +151,8 @@ pub(crate) fn run(
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env("GIT_PREFIX", prefix)
+            .env("PATH", &path)
+            .env("GIT_EXEC_PATH", exec_path)
             .stdin(Stdio::null())
             .stdout(Stdio::from(out))
             .status())

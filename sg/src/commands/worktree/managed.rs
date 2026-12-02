@@ -61,10 +61,7 @@ pub(super) fn add(
     } else {
         None
     };
-    let mut w = engine::apply_create(plan, &())?;
-    if args.ephemeral {
-        w = engine::mark_ephemeral(&ctx, &w)?;
-    }
+    let w = engine::apply_create(plan.with_ephemeral(args.ephemeral), &())?;
     if let Some(path) = json_path {
         emit(
             &serde_json::json!({"path":path, "worktree":path,"branch":args.branch, "base":w.head_at_creation,

@@ -221,6 +221,21 @@ pub(super) fn refuse_occupied(target: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn environment_backend() -> Result<Option<&'static str>> {
+    let Some(value) = std::env::var_os("SIMGIT_POPULATE") else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .context("SIMGIT_POPULATE requires a backend name")?;
+    match value.to_ascii_lowercase().as_str() {
+        "checkout" | "git-checkout" => Ok(Some("git-checkout")),
+        "reflink" | "cow" | "cow-clone" => Ok(Some("cow-clone")),
+        "overlay" => Ok(Some("overlay")),
+        _ => bail!("unknown SIMGIT_POPULATE={value} (use reflink, overlay, or checkout)"),
+    }
+}
+
 /// Choose how to populate the worktree. Prefers per-file reflink, then
 /// fuse-overlayfs, then a plain checkout. `SIMGIT_POPULATE` (reflink | overlay |
 /// checkout) forces a specific mode and errors if it is unavailable.
@@ -229,9 +244,8 @@ pub(super) fn select_populate_mode(
     target_parent: &Path,
     require_cow: bool,
 ) -> Result<PopulateMode> {
-    if std::env::var("SIMGIT_POPULATE")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "checkout" | "git-checkout"))
-    {
+    let forced = environment_backend()?;
+    if forced == Some("git-checkout") {
         anyhow::ensure!(
             !require_cow,
             "SIMGIT_POPULATE=checkout conflicts with --require-cow"
@@ -240,17 +254,13 @@ pub(super) fn select_populate_mode(
     }
     if !cow::recipe_cacheable(repo)? {
         anyhow::ensure!(
-            !require_cow
-                && !matches!(
-                    std::env::var("SIMGIT_POPULATE").as_deref(),
-                    Ok("overlay" | "reflink" | "cow" | "cow-clone")
-                ),
+            !require_cow && forced.is_none(),
             "CWT_CAPABILITY_UNAVAILABLE: checkout recipe requires Git"
         );
         return Ok(PopulateMode::GitCheckout);
     }
-    if let Ok(forced) = std::env::var("SIMGIT_POPULATE") {
-        return match forced.to_lowercase().as_str() {
+    if let Some(forced) = forced {
+        return match forced {
             "reflink" | "cow" | "cow-clone" => {
                 if cow::clone_supported(&repo.common_git_dir, target_parent)? {
                     Ok(PopulateMode::CowClone)
@@ -265,13 +275,7 @@ pub(super) fn select_populate_mode(
                     bail!("SIMGIT_POPULATE=overlay but fuse-overlayfs is not installed or its mount probe failed")
                 }
             }
-            "checkout" | "git-checkout" => {
-                if require_cow {
-                    bail!("SIMGIT_POPULATE=checkout conflicts with --require-cow");
-                }
-                Ok(PopulateMode::GitCheckout)
-            }
-            other => bail!("unknown SIMGIT_POPULATE={other} (use reflink, overlay, or checkout)"),
+            _ => unreachable!("checkout was already selected"),
         };
     }
 
@@ -535,9 +539,7 @@ fn configure_sparse(target: &Path, sparse: &[String]) -> Result<()> {
 /// rather than one per path outside the cone. On a 100k-path tree that is the
 /// difference between a 7.9 MiB index per worktree and 0.8 MiB.
 fn reapply_sparse(target: &Path) -> Result<()> {
-    run_git_at(target, ["config", "index.sparse", "true"])
-        .context("enable the sparse index for this worktree")?;
-    run_git_at(target, ["sparse-checkout", "reapply"])
+    run_git_at(target, ["sparse-checkout", "reapply", "--sparse-index"])
         .context("apply sparse patterns to the worktree index")
 }
 
@@ -614,10 +616,8 @@ fn populate_by_file(target: &Path, baseline: &Path) -> Result<()> {
 /// index, re-recorded to describe the clone's own inodes; see `index`.
 fn adopt_baseline_index(target: &Path, baseline: &Path) -> Result<()> {
     let index = cow::baseline_index(baseline).context("baseline has no published index")?;
-    let git_dir = PathBuf::from(git_path_output(
-        target,
-        ["rev-parse", "--absolute-git-dir"],
-    )?);
+    let git_dir =
+        crate::engine::git_path(git_command_at(target)?.args(["rev-parse", "--absolute-git-dir"]))?;
     let worktree_index = git_dir.join("index");
     fs::copy(&index, &worktree_index).context("install baseline index")?;
     if let Err(error) = index::adopt_stat_data(&worktree_index, target) {
@@ -815,7 +815,7 @@ fn record_source(target: &Path, tree: &Path) -> Result<()> {
 
 /// Select against the destination volume before registering any Git worktree.
 pub(crate) fn registered_backend(cwd: &Path, target: &Path) -> Result<&'static str> {
-    registered_backend_for(cwd, target, "auto", None)
+    registered_backend_for(cwd, target, environment_backend()?.unwrap_or("auto"), None)
 }
 
 pub(crate) fn registered_backend_for(
@@ -896,9 +896,7 @@ pub(super) fn select_checkout_mode(
         && !overlay_source_compatible(&repo.top_level, target, start)?
     {
         anyhow::ensure!(
-            !require_cow
-                && !std::env::var("SIMGIT_POPULATE")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("overlay")),
+            !require_cow && environment_backend()? != Some("overlay"),
             "CWT_CAPABILITY_UNAVAILABLE: destination or source paths are unsupported by overlay"
         );
         return Ok(PopulateMode::GitCheckout);
@@ -928,7 +926,10 @@ fn overlay_source_compatible(
         return Ok(true);
     }
     let oid = std::str::from_utf8(&tree.stdout)?.trim_end();
-    let entries = git_output_at(cwd, ["ls-tree", "-r", "-z", "--name-only", oid])?;
+    let entries = git_output_at(
+        cwd,
+        ["ls-tree", "--full-tree", "-r", "-z", "--name-only", oid],
+    )?;
     if !entries.status.success() {
         return Err(git_failure("inspect overlay source paths", &entries));
     }
@@ -938,45 +939,44 @@ fn overlay_source_compatible(
         .any(|part| part.starts_with(b".wh.")))
 }
 
+/// Check the actual linked checkout's config and tree before pinning layers.
+pub(crate) fn registered_source_compatible(
+    target: &Path,
+    backend: &str,
+    head: &str,
+) -> Result<bool> {
+    let repo = discover_repo(target)?;
+    Ok(cow::recipe_cacheable(&repo)?
+        && (backend != "overlay"
+            || overlay_source_compatible(target, target, Some(head.as_ref()))?))
+}
+
 /// Materialize only after Git allocated the actual HEAD, admin and final path.
 /// A partial failure retains the registered path. Replaying a hard reset over
 /// a partly populated worktree would overwrite edits made during the failure.
-pub(crate) fn materialize_registered(target: &Path, requested: &str) -> Result<String> {
-    materialize_with_dependencies(target, requested, None)
-}
-
-pub(crate) fn materialize_with_dependencies(
+pub(crate) fn materialize_registered(
     target: &Path,
     requested: &str,
+    expected_head: &str,
     deps: Option<&Path>,
+    backend_required: bool,
 ) -> Result<String> {
     anyhow::ensure!(
         is_empty_linked_worktree(target),
         "CWT_RECOVERY_REQUIRED: {} already contains files",
         target.display()
     );
-    if requested == "git-checkout" {
-        populate_git(target, &[], destination_index_hook(target, None)?)?;
-        return Ok(requested.to_owned());
-    }
     let repo = discover_repo(target)?;
     let actual = git_path_output(target, ["rev-parse", "HEAD"])?;
-    if !cow::recipe_cacheable(&repo)?
-        || (requested == "overlay"
-            && !overlay_source_compatible(target, target, Some(actual.as_ref()))?)
-    {
-        populate_git(
-            target,
-            &[],
-            destination_index_hook(target, Some(&repo.common_git_dir))?,
-        )?;
-        return Ok("git-checkout".into());
-    }
+    anyhow::ensure!(
+        actual == expected_head,
+        "CWT_RECOVERY_REQUIRED registered HEAD changed before materialization"
+    );
     match requested {
         "cow-clone" => populate_clone(&repo, target, &actual, &[])?,
         "overlay" => {
             if let Err(error) = populate_overlay(&repo, target, &actual, deps) {
-                if !overlay::unavailable(&error) || std::env::var_os("SIMGIT_POPULATE").is_some() {
+                if !overlay::unavailable(&error) || backend_required {
                     return Err(error);
                 }
                 overlay::undo_unmounted_intent(&repo.common_git_dir, target, &actual)?;
@@ -985,9 +985,6 @@ pub(crate) fn materialize_with_dependencies(
                     "CWT_RECOVERY_REQUIRED: destination changed after mount refusal"
                 );
                 run_git_at(target, ["read-tree", "-m", "-u", "HEAD"])?;
-                eprintln!(
-                    "fuse-overlayfs became unavailable; completed the registered worktree with Git"
-                );
                 return Ok("git-checkout".into());
             }
         }
@@ -1083,14 +1080,12 @@ mod tests {
     use crate::commands::worktree::locks::{allocation_lock_reason, BranchClaim};
     use crate::commands::worktree::remove::remove_worktree_force;
     use crate::commands::worktree::repo::{
-        discover_repo, git_common_command, git_output_common, git_path_output, resolve_commit,
-        run_command,
+        discover_repo, git_common_command, git_output_common, resolve_commit, run_command,
     };
     use crate::commands::worktree::test_support::{add_cow_worktree, add_git_worktree, Fixture};
     use crate::commands::worktree::{cow, overlay, WorktreeAdd};
     use anyhow::{Context, Result};
     use std::fs;
-    use std::path::PathBuf;
     use std::process::Command;
 
     /// Run explicitly inside a mount-capable Linux namespace in addition to
@@ -1310,10 +1305,9 @@ mod tests {
         )?;
         populate_by_file(&target, &baseline)?;
 
-        let git_dir = PathBuf::from(git_path_output(
-            &target,
-            ["rev-parse", "--absolute-git-dir"],
-        )?);
+        let git_dir = crate::engine::git_path(
+            git_command_at(&target)?.args(["rev-parse", "--absolute-git-dir"]),
+        )?;
         let installed = git_dir.join("index");
         let adopted = fixture.root.join("per-file-adopted.index");
         fs::copy(&installed, &adopted)?;

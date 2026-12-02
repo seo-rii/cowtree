@@ -55,6 +55,15 @@ worktree. Hook children can invoke Git in another repository with `git -C`.
 The linked worktree records `ORIG_HEAD` before hooks run. Cowtree uses the
 native checkout for active object replacements, index-change hooks, and
 relative hook directories whose contents depend on the target checkout.
+Checkout hooks receive the original Git's helper directory in `GIT_EXEC_PATH`
+and at the front of `PATH`. When a project requires an accelerated backend,
+cowtree checks the proposed tree before registration where Git's start point
+is known. It verifies the actual registered HEAD again before materialization.
+A changed or remote-inferred incompatible HEAD leaves the registration available
+for inspection and reports a capability error. Set `workspace.backend` to
+`"git-checkout"` in the original repository and run `cowtree repair` to
+complete the same checkout. Alternatively, `cowtree eject PATH` releases
+the unpopulated Git worktree and preserves files added at the destination.
 The real destination index triggers the Git hook. Source builders isolate
 their temporary indexes from hook execution. Automatic backend selection
 also checks that overlay can represent the requested path and tracked names.

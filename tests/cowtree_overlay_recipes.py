@@ -62,6 +62,14 @@ def check(binary, root):
         first = add("first")
         assert first["backend"] == "overlay"
         assert git("rev-parse", "--verify", "ORIG_HEAD", cwd=root / "first") == git("rev-parse", "HEAD")
+        policy_snapshots = {}
+        for boolean in ("0", "off", "1", "true"):
+            env["GIT_ATTR_NOSYSTEM"] = boolean
+            policy_snapshots[boolean] = add("system-attrs-" + boolean)["source_snapshot"]
+        del env["GIT_ATTR_NOSYSTEM"]
+        assert policy_snapshots["0"] == policy_snapshots["off"]
+        assert policy_snapshots["1"] == policy_snapshots["true"]
+        assert policy_snapshots["0"] != policy_snapshots["1"]
         restricted = add("restricted", mask=0o077)
         git("worktree", "add", "-q", "--detach", root / "native-mask", mask=0o077)
         assert first["source_snapshot"] != restricted["source_snapshot"]
@@ -117,6 +125,53 @@ def check(binary, root):
         assert not os.path.ismount(root / "first")
         run(root / "bin/git", "worktree", "prune")
         assert os.path.ismount(root / "first")
+
+        (repo / ".cowtree.toml").write_text('version=1\n[workspace]\nbackend="fuse-overlayfs"\n')
+        shim = root / "bin/git"
+        run(shim, "worktree", "add", root / "implicit-bad", cwd=repo / "layer", ok=False)
+        assert not (root / "implicit-bad").exists()
+        git("show-ref", "--verify", "--quiet", "refs/heads/implicit-bad", ok=False)
+
+        # A matching local branch has priority over the incompatible current HEAD.
+        git("branch", "eligible", "HEAD^")
+        run(shim, "worktree", "add", root / "eligible")
+        assert os.path.ismount(root / "eligible")
+        assert git("rev-parse", "HEAD", cwd=root / "eligible") == git("rev-parse", "HEAD^")
+
+        # Remote guessing belongs to Git. An incompatible inferred HEAD
+        # retains the registration and cannot switch to a native checkout.
+        env.pop("GIT_CONFIG_NOSYSTEM", None)  # permit replay with the same plain Git context
+        git("remote", "add", "fixture", str(repo))
+        git("config", "worktree.guessRemote", "true")
+        calls = root / "remote-hook-calls"
+        env["COWTREE_TEST_HOOK_LOG"] = str(calls)
+        checkout_hook = repo / ".git/hooks/post-checkout"
+        checkout_hook.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" >> "$COWTREE_TEST_HOOK_LOG"\n')
+        checkout_hook.chmod(0o755)
+        for name in ("from-remote", "from-remote-eject"):
+            git("update-ref", "refs/remotes/fixture/" + name, "HEAD")
+            run(shim, "worktree", "add", root / name, ok=False)
+            assert git("rev-parse", "HEAD", cwd=root / name) == git("rev-parse", "HEAD")
+            assert not (root / name / "layer/.wh.entry").exists()
+            assert not os.path.ismount(root / name)
+        assert not calls.exists()
+        retained = root / "from-remote-eject"
+        (retained / "user-note").write_text("my notes")
+        run(binary, "eject", retained)
+        assert (retained / "user-note").read_text() == "my notes"
+        assert git("branch", "--show-current", cwd=retained).strip() == b"from-remote-eject"
+
+        target = root / "from-remote"
+        old_admin = git("rev-parse", "--absolute-git-dir", cwd=target)
+        (repo / ".cowtree.toml").write_text('version=1\n[workspace]\nbackend="git-checkout"\n')
+        run(binary, "repair")
+        run(binary, "repair")
+        assert git("rev-parse", "--absolute-git-dir", cwd=target) == old_admin
+        assert (target / "layer/.wh.entry").read_bytes() == b"whiteout name"
+        assert calls.read_text().splitlines() == [str(target)]
+        run(shim, "worktree", "remove", target)
+        assert not target.exists()
+        assert git("show-ref", "--verify", "refs/heads/from-remote")
     finally:
         for item in root.iterdir():
             if os.path.ismount(item):

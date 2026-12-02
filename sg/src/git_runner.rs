@@ -382,37 +382,14 @@ impl GitContext {
         selection: &[OsString],
     ) -> Result<(Self, PathBuf)> {
         let cwd = cwd.canonicalize()?;
-        let query = |fields: &[&str]| -> Result<Vec<u8>> {
-            let out = git
-                .command(&cwd)
-                .args(selection)
-                .args(["rev-parse", "--path-format=absolute"])
-                .args(fields)
-                .output()?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr).trim_end()
-            );
-            let mut bytes = out.stdout;
-            ensure!(bytes.pop() == Some(b'\n'), "invalid Git directory output");
-            Ok(bytes)
-        };
-        // Git 2.39 has no NUL-delimited rev-parse output. Read both paths in
-        // one process in the common case. Separate queries preserve literal
-        // newlines in either directory name.
-        let pair = query(&["--git-common-dir", "--absolute-git-dir"])?;
-        let fields: Vec<_> = pair.split(|&b| b == b'\n').collect();
-        let (common, admin) = match fields.as_slice() {
-            [common, admin] => (
-                PathBuf::from(OsStr::from_bytes(common)),
-                PathBuf::from(OsStr::from_bytes(admin)),
-            ),
-            _ => (
-                PathBuf::from(OsString::from_vec(query(&["--git-common-dir"])?)),
-                PathBuf::from(OsString::from_vec(query(&["--absolute-git-dir"])?)),
-            ),
-        };
+        let (common, admin) = directory_pair(
+            || {
+                let mut cmd = git.command(&cwd);
+                cmd.args(selection);
+                Ok(cmd)
+            },
+            ["--git-common-dir", "--absolute-git-dir"],
+        )?;
         Ok((
             Self {
                 cwd,
@@ -437,4 +414,39 @@ impl GitContext {
     pub fn command(&self) -> Command {
         self.at(&self.cwd)
     }
+}
+
+pub(crate) fn directory_pair(
+    command: impl Fn() -> Result<Command>,
+    names: [&str; 2],
+) -> Result<(PathBuf, PathBuf)> {
+    let query = |fields: &[&str]| -> Result<Vec<u8>> {
+        let out = command()?
+            .args(["rev-parse", "--path-format=absolute"])
+            .args(fields)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr).trim_end()
+        );
+        let mut bytes = out.stdout;
+        ensure!(bytes.pop() == Some(b'\n'), "invalid Git directory output");
+        Ok(bytes)
+    };
+    // Git 2.39 has no NUL-delimited rev-parse output. Read both paths in
+    // one process in the common case. Separate queries preserve literal
+    // newlines in either directory name.
+    let pair = query(&names)?;
+    let fields: Vec<_> = pair.split(|&b| b == b'\n').collect();
+    Ok(match fields.as_slice() {
+        [common, admin] => (
+            PathBuf::from(OsStr::from_bytes(common)),
+            PathBuf::from(OsStr::from_bytes(admin)),
+        ),
+        _ => (
+            PathBuf::from(OsString::from_vec(query(&[names[0]])?)),
+            PathBuf::from(OsString::from_vec(query(&[names[1]])?)),
+        ),
+    })
 }

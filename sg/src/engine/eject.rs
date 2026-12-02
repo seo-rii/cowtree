@@ -30,13 +30,18 @@ pub fn eject(c: &GitContext, p: &Path) -> Result<WorkspaceHandle> {
     let _guard = exclusive(c, &normalized(c, p)?)?;
     let mut w = require(c, p)?;
     if !w.lifecycle.starts_with("eject_") {
-        health(c, &w)?;
+        let unmaterialized = w.lifecycle == "backend_unavailable";
+        if unmaterialized {
+            verify_unmaterialized(c, &w)?;
+        } else {
+            health(c, &w)?;
+        }
         ensure!(
             owner_lock(&w)?.is_some(),
             "expected manager lock before ejecting"
         );
         w.operation_id = Uuid::new_v4().to_string();
-        let phase = if w.backend == "overlay" {
+        let phase = if w.backend == "overlay" && !unmaterialized {
             "eject_copying"
         } else {
             "eject_unlocking"

@@ -25,9 +25,17 @@ pub(super) fn health(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
 
 fn restore_manager_lock(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
     let lock = w.git_admin_dir.join("locked");
+    let expected = reason(w);
+    if fs::read_to_string(&lock).is_ok_and(|value| value.trim_end() == expected) {
+        return Ok(());
+    }
+    // Ready launchers hold shared path leases. Serialize repairs, then
+    // recheck both the native owner and the registration before changing it.
+    let _allocation = repo_lock(c)?;
+    verify_registration(c, w)?;
     match fs::read_to_string(&lock) {
         Ok(value) => ensure!(
-            value.trim_end() == reason(w),
+            value.trim_end() == expected,
             "workspace lock has changed at {:?}",
             w.path
         ),
@@ -35,7 +43,7 @@ fn restore_manager_lock(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             success(
                 c.command()
                     .args(["worktree", "lock", "--reason"])
-                    .arg(reason(w))
+                    .arg(&expected)
                     .arg("--")
                     .arg(&w.path)
                     .status()?,
@@ -132,6 +140,27 @@ pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
                     }
                     complete_create(c, &mut w, &())?;
                 }
+                "backend_unavailable" => {
+                    verify_unmaterialized(c, &w)?;
+                    ensure!(w.replayable, "CWT_RECOVERY_REQUIRED use cowtree eject to retain the unpopulated checkout with its original Git configuration");
+                    let origin =
+                        GitContext::from_runner(c.git.clone(), &w.hook_invocation_cwd, &[])?;
+                    ensure!(
+                        origin.common_dir == c.common_dir,
+                        "original checkout context changed"
+                    );
+                    let level = if w.environment_requested {
+                        ReadyLevel::Environment
+                    } else {
+                        ReadyLevel::Git
+                    };
+                    if crate::project::backend_for_request(&origin, level)?.as_deref()
+                        == Some("git-checkout")
+                    {
+                        w.backend = "git-checkout".into();
+                    }
+                    complete_create(c, &mut w, &())?;
+                }
                 "removing" => resume_removal(c, &mut w)?,
                 phase if phase.starts_with("eject_") => conversion::resume(c, &mut w)?,
                 "hook_finished" | "environment_preparing" => {
@@ -215,10 +244,11 @@ pub fn run(c: &GitContext, p: &Path, args: &[OsString]) -> Result<i32> {
     if !ready {
         drop(lease);
         lease = exclusive(c, &path)?;
-        let original = w.workspace_id;
+        let original_id = w.workspace_id;
+        let generation = w.generation;
         w = require(c, p)?;
         ensure!(
-            w.workspace_id == original,
+            w.workspace_id == original_id && w.generation == generation,
             "workspace was replaced before preparation"
         );
         health(c, &w)?;
@@ -231,11 +261,13 @@ pub fn run(c: &GitContext, p: &Path, args: &[OsString]) -> Result<i32> {
             .try_lock_shared()
             .context("CWT_WORKSPACE_BUSY acquiring session lease")?;
     }
+    let current = require(c, p)?;
     ensure!(
-        require(c, p)?.workspace_id == w.workspace_id,
+        current.workspace_id == w.workspace_id && current.generation == w.generation,
         "workspace changed while acquiring lease"
     );
     verify_registration(c, &w)?;
+    restore_manager_lock(c, &w)?;
     environment::ensure_idle(&c.common_dir, &w.path)?;
     let mut cmd = Command::new(program);
     cmd.current_dir(&path)
@@ -496,6 +528,48 @@ fn check_protected_refs(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
             shared(&format!("{filter}={oid}"))?,
             "worktree-private ref {} has no protecting shared ref; preserve {oid} before removal",
             String::from_utf8_lossy(name)
+        );
+    }
+    check_reflog(c, w)
+}
+
+// Reflog entries protect both the old and new OID. Let Git enumerate the
+// entries for this registration, including reftable, then subtract the refs
+// and reflogs of the common repository. Its HEAD and private logs survive
+// retirement. Other linked worktrees can be retired concurrently, so their
+// private history cannot supply that protection.
+fn check_reflog(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
+    use std::process::Stdio;
+
+    // Keep explicitly named blobs, trees and tag objects along with commits.
+    // A depth-zero tree filter skips the ordinary file graph of every commit.
+    const WALK: [&str; 6] = [
+        "--no-replace-objects",
+        "rev-list",
+        "--single-worktree",
+        "--objects",
+        "--no-object-names",
+        "--filter=tree:0",
+    ];
+    let mut roots = c
+        .at(&w.git_admin_dir)
+        .args(WALK)
+        .args(["--reflog", "--no-walk=unsorted"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let lost = output(
+        c.at(&c.common_dir)
+            .args(WALK)
+            .args(["--max-count=1", "--not", "--all", "--reflog", "--stdin"])
+            .stdin(roots.stdout.take().context("missing reflog pipe")?),
+    );
+    let status = roots.wait()?;
+    let lost = lost?;
+    success(status).context("inspect worktree reflog")?;
+    if let Some(oid) = lost.split(|&b| b == b'\n').find(|line| !line.is_empty()) {
+        bail!(
+            "worktree reflog protects object {}; preserve it on a shared branch or tag before removal",
+            String::from_utf8_lossy(oid)
         );
     }
     Ok(())

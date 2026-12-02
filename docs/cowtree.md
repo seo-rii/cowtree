@@ -83,15 +83,17 @@ disk space after removal. Inspect retained data before reclaiming it.
 Cowtree keeps a worktree during an active Git index operation and when its
 only protecting ref belongs to the worktree itself. This includes commits
 saved in private refs after switching back to a branch. Preserve these
-commits on a shared branch or tag before removing the worktree. A private
-ref pointing to a tag object, tree, or blob can be preserved by copying the
-ref to a shared tag. For tracked files marked assume-unchanged or skip-worktree, cowtree
+commits on a shared branch or tag before removing the worktree. Removal also
+checks old and new object IDs in its reflogs, so switching back to a branch
+keeps detached work recoverable. Preserve a tag object, tree, or blob from
+a private ref or reflog by pointing a shared tag at its object ID. For tracked files marked assume-unchanged or skip-worktree, cowtree
 checks the working bytes through a private Git index before retirement.
-Edits in those files prevent removal. Repair restores a missing
-manager lock and reports a conflicting native user lock.
+Edits in those files prevent removal. Repair and launch restore a missing
+manager lock and report a conflicting native user lock.
 
 Automatic workspace cleanup is opt-in. `cowtree add --ephemeral ...`
-creates an eligible workspace. `cowtree gc` applies the same safety checks
+records cleanup eligibility before checkout, including when environment preparation
+must be resumed. `cowtree gc` applies the same safety checks
 to each eligible workspace and reports skips. Persistent worktrees stay in
 place. Git branches survive retirement.
 

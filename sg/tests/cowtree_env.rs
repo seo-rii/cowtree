@@ -315,7 +315,7 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
     let fail = f.root.join("fail-install");
     fs::write(&fail, "")?;
-    let failed = f.cowtree(&["add", "-b", "feature", "../feature"])?;
+    let failed = f.cowtree(&["add", "--ephemeral", "-b", "feature", "../feature"])?;
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
     let err = String::from_utf8_lossy(&failed.stderr);
@@ -323,6 +323,8 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
     let before = f.ok(&["status", "../feature"])?;
     assert_eq!(before[0]["git_readiness"], "ready");
     assert_eq!(before[0]["lifecycle"], "environment_failed");
+    assert_eq!(before[0]["ephemeral"], true);
+    assert!(f.ok(&["gc"])?["retired"].as_array().unwrap().is_empty());
     let worktree = f.root.join("feature");
     assert!(worktree.join(".git").is_file());
     f.git(&["show-ref", "--verify", "--quiet", "refs/heads/feature"])?;
@@ -342,6 +344,7 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
     let recovered = f.ok(&["prepare", "../feature"])?;
     assert_eq!(recovered["workspace_id"], before[0]["workspace_id"]);
     assert_eq!(recovered["environment_readiness"], "ready");
+    assert_eq!(recovered["ephemeral"], true);
     assert_eq!(
         fs::read(worktree.join("node_modules/example/index.js"))?,
         b"package-bytes\n"
@@ -351,6 +354,56 @@ fn failed_install_preserves_registration_and_retries_environment_only() -> Resul
     assert_eq!(
         fs::read(f.root.join("install-calls"))?,
         b"install\ninstall\n"
+    );
+    assert_eq!(
+        f.ok(&["gc"])?["retired"][0]["workspace_id"],
+        recovered["workspace_id"]
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_ephemeral_retry_keeps_its_own_allocation_identity() -> Result<()> {
+    let f = BunProject::new()?;
+    f.enable()?;
+    let hold = f.root.join("fail-install");
+    fs::write(&hold, "")?;
+    let failed = f
+        .command(env!("CARGO_BIN_EXE_sg"))?
+        .args(["add", "provider", "--ephemeral", "--path", "../wt"])
+        .output()?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("CWT_ENVIRONMENT_FAILED"));
+    let original = f.ok(&["status", "../wt"])?;
+    assert_eq!(original[0]["ephemeral"], true);
+    fs::remove_file(hold)?;
+    let recovered = f.ok(&["prepare", "../wt"])?;
+    assert_eq!(recovered["workspace_id"], original[0]["workspace_id"]);
+    assert_eq!(
+        f.ok(&["gc"])?["retired"][0]["workspace_id"],
+        recovered["workspace_id"]
+    );
+
+    let replacement = f.ok(&["add", "--git-only", "-b", "replacement", "../wt"])?;
+    assert_eq!(replacement["ephemeral"], false);
+    assert_ne!(replacement["workspace_id"], recovered["workspace_id"]);
+    let old = format!(
+        "cowtree:{}:{}",
+        recovered["workspace_id"].as_str().unwrap(),
+        recovered["generation"]
+    );
+    let remove = f
+        .command(env!("CARGO_BIN_EXE_sg"))?
+        .args(["remove", &old])
+        .output()?;
+    assert!(
+        remove.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    assert_eq!(
+        f.ok(&["status", "../wt"])?[0]["workspace_id"],
+        replacement["workspace_id"]
     );
     Ok(())
 }
@@ -534,7 +587,22 @@ fn local_grant_change_applies_to_ready_worktree_and_preserves_destination_edits(
     fs::write(&copy, b"workspace")?;
     f.ok(&["enable", "--preset", "bun-sveltekit"])?;
     f.ok(&["prepare", "../work"])?;
-    assert_eq!(fs::read(copy)?, b"workspace");
+    assert_eq!(fs::read(&copy)?, b"workspace");
+    fs::remove_file(&copy)?;
+    assert_eq!(
+        f.ok(&["status", "../work"])?[0]["environment_readiness"],
+        "stale"
+    );
+    f.ok(&["prepare", "../work"])?;
+    assert_eq!(fs::read(&copy)?, b"local");
+    fs::remove_file(&copy)?;
+    symlink(f.repo.join("settings.private"), &copy)?;
+    assert_eq!(
+        f.ok(&["status", "../work"])?[0]["environment_readiness"],
+        "stale"
+    );
+    assert!(!f.cowtree(&["prepare", "../work"])?.status.success());
+    assert!(copy.symlink_metadata()?.is_symlink());
     Ok(())
 }
 
@@ -551,6 +619,23 @@ fn local_resolver_config_is_authorized_before_copy_and_survives_relocation() -> 
         "--copy-local",
         ".npmrc",
     ])?;
+    f.git(&["worktree", "add", "--detach", "../native"])?;
+    let linked = f.root.join("native");
+    let enable_in_linked = || -> Result<Output> {
+        Ok(f.command(env!("CARGO_BIN_EXE_cowtree"))?
+            .current_dir(&linked)
+            .args(["enable", "--preset", "bun-sveltekit"])
+            .output()?)
+    };
+    assert!(enable_in_linked()?.status.success());
+    assert!(!linked.join(".npmrc").exists());
+    let saved = fs::read(f.repo.join(".git/cowtree/bun-policy.json"))?;
+    fs::write(linked.join(".npmrc"), b"fund=false")?;
+    assert!(!enable_in_linked()?.status.success());
+    assert_eq!(
+        fs::read(f.repo.join(".git/cowtree/bun-policy.json"))?,
+        saved
+    );
     f.ok(&["add", "--detach", "../initial"])?;
     let wt = f.root.join("initial");
     assert_eq!(fs::read(wt.join(".npmrc"))?, original);

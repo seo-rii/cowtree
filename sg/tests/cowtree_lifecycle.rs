@@ -541,6 +541,98 @@ fn attached_worktree_keeps_its_private_commit_reachable_through_gc() {
 }
 
 #[test]
+fn reflog_only_detached_commits_keep_the_ephemeral_registration() {
+    for only_old_oid in [false, true] {
+        let root = fixture();
+        let repo = root.0.join("repo");
+        git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        let w = report(&root, &["add", "--ephemeral", "-b", "topic", "../wt"]);
+        let wt = root.0.join("wt");
+        git(&wt, &["switch", "--detach"]);
+        git(&wt, &["commit", "--allow-empty", "-qm", "detached work"]);
+        let oid = String::from_utf8(git(&wt, &["rev-parse", "HEAD"]).stdout).unwrap();
+        let oid = oid.trim();
+        git(&wt, &["switch", "topic"]);
+        if only_old_oid {
+            // Remove the entry recording the commit as a new OID. The next
+            // entry still protects its old OID, which reflog show omits.
+            git(&wt, &["reflog", "delete", "HEAD@{1}"]);
+            let shown = git(&wt, &["reflog", "show", "--format=%H", "HEAD"]);
+            assert!(!String::from_utf8(shown.stdout)
+                .unwrap()
+                .lines()
+                .any(|s| s == oid));
+        }
+        let gc = report(&root, &["gc"]);
+        assert_eq!(gc["kept"][0]["workspace_id"], w["workspace_id"]);
+        assert!(gc["kept"][0]["reason"].as_str().unwrap().contains(oid));
+        refused(&root, &["remove", "../wt"], "worktree reflog");
+        let preview = git(&repo, &["prune", "--dry-run", "--expire=now"]);
+        assert!(!String::from_utf8(preview.stdout).unwrap().contains(oid));
+
+        if only_old_oid {
+            // Surviving shared reflogs retain their old commits even when
+            // no branch tip reaches them.
+            git(&repo, &["branch", "shared-log", oid]);
+            git(&repo, &["update-ref", "refs/heads/shared-log", "HEAD"]);
+        } else {
+            git(&repo, &["tag", "saved", oid]);
+        }
+        assert_eq!(
+            report(&root, &["gc"])["retired"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        let preview = git(&repo, &["prune", "--dry-run", "--expire=now"]);
+        assert!(!String::from_utf8(preview.stdout).unwrap().contains(oid));
+    }
+}
+
+#[test]
+fn a_private_reflogs_old_blob_tree_or_tag_survives_retirement_checks() {
+    for kind in ["blob", "tree", "tag"] {
+        let root = fixture();
+        let repo = root.0.join("repo");
+        git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        let w = report(&root, &["add", "--ephemeral", "-b", "feature", "../wt"]);
+        let wt = root.0.join("wt");
+        fs::write(wt.join("tracked"), b"uncommitted content").unwrap();
+        git(&wt, &["add", "tracked"]);
+        let object = match kind {
+            "blob" => git(&wt, &["rev-parse", ":tracked"]),
+            "tree" => git(&wt, &["write-tree"]),
+            _ => {
+                git(&wt, &["tag", "-a", "-m", "annotation", "temporary"]);
+                let object = git(&wt, &["rev-parse", "temporary"]);
+                git(&wt, &["tag", "-d", "temporary"]);
+                object
+            }
+        };
+        let oid = String::from_utf8(object.stdout).unwrap();
+        let oid = oid.trim();
+        git(&wt, &["reset", "--hard", "HEAD"]);
+        let private = "refs/worktree/snapshot";
+        git(&wt, &["update-ref", "--create-reflog", private, oid]);
+        git(&wt, &["update-ref", private, "HEAD"]);
+        let preview = || {
+            let out = git(&repo, &["prune", "--dry-run", "--expire=now"]);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(!preview().contains(oid));
+        refused(&root, &["remove", "../wt"], oid);
+        assert_eq!(
+            report(&root, &["gc"])["kept"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        git(&repo, &["update-ref", "refs/tags/saved", oid]);
+        assert_eq!(
+            report(&root, &["gc"])["retired"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        assert!(!preview().contains(oid));
+    }
+}
+
+#[test]
 fn private_annotated_tag_needs_its_tag_object_preserved() {
     let root = fixture();
     let repo = root.0.join("repo");
@@ -642,6 +734,56 @@ fn manager_cannot_retire_a_worktree_after_native_git_replaces_its_lock() {
         git(&root.0.join("wt"), &["branch", "--show-current"]).stdout,
         b"feature\n"
     );
+}
+
+#[test]
+fn concurrent_launches_restore_a_missing_native_lock_and_respect_foreign_locks() {
+    use std::process::Stdio;
+
+    let root = fixture();
+    let w = report(&root, &["add", "-b", "feature", "../wt"]);
+    let repo = root.0.join("repo");
+    let locked = path_in(&w, "git_admin_dir").join("locked");
+    let initial = fs::read(&locked).unwrap();
+    let mut session = cli(
+        &root,
+        &[
+            "run",
+            "../wt",
+            "--",
+            "sh",
+            "-c",
+            "touch ../leased; read -r line || :",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let gate = session.stdin.take().unwrap();
+    wait_for_file(&root.0.join("leased"));
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    let readers: Vec<_> = (0..4)
+        .map(|_| cli(&root, &["run", "../wt", "--", "true"]).spawn().unwrap())
+        .collect();
+    for mut reader in readers {
+        assert!(reader.wait().unwrap().success());
+    }
+    assert_eq!(fs::read(&locked).unwrap(), initial);
+
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    git(
+        &repo,
+        &["worktree", "lock", "--reason", "operator", "../wt"],
+    );
+    refused(
+        &root,
+        &["run", "../wt", "--", "touch", "../unexpected-child"],
+        "lock has changed",
+    );
+    assert!(!root.0.join("unexpected-child").exists());
+    assert_eq!(fs::read_to_string(&locked).unwrap().trim_end(), "operator");
+    drop(gate);
+    assert!(session.wait().unwrap().success());
 }
 
 #[test]

@@ -68,7 +68,6 @@ pub fn enable(common_dir: &Path, project: &Path) -> Result<()> {
 }
 
 pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -> Result<()> {
-    let input = load(common_dir, project)?;
     let current = policy(common_dir);
     let old: Value = if current.try_exists()? {
         crate::journal::read(&current)?
@@ -79,6 +78,12 @@ pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -
         refresh_copy_source(common_dir, project, local_policy(common_dir, &old)?)?
     } else {
         validate_local(common_dir, project, paths)?
+    };
+    let input = if allowlist.is_null() {
+        load(common_dir, project)?
+    } else {
+        let pending = pending_configs(common_dir, project, &allowlist, true)?;
+        inputs::load_with_local_configs(common_dir, project, &pending)?
     };
     eprintln!("Bun/SvelteKit preparation permits bun install --frozen-lockfile --backend copyfile and each project's installed svelte-kit sync.");
     for (name, script) in &input.scripts {
@@ -491,6 +496,36 @@ fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
                     if entry.file_type()?.is_dir() {
                         dirs.push(rel);
                     } else if entry.file_name() == "$types.d.ts" {
+                        ensure!(
+                            entry.file_type()?.is_file(),
+                            "unexpected Kit declaration symlink"
+                        );
+                        let declaration = fs::read_to_string(entry.path())?;
+                        for name in [
+                            "proxy+page",
+                            "proxy+layout",
+                            "proxy+page.server",
+                            "proxy+layout.server",
+                        ] {
+                            if declaration.contains(&format!("import('./{name}.js')")) {
+                                let proxy = ["ts", "tsx", "js", "jsx"]
+                                    .into_iter()
+                                    .map(|ext| dir.join(format!("{name}.{ext}")))
+                                    .find(|path| {
+                                        project
+                                            .join(path)
+                                            .symlink_metadata()
+                                            .is_ok_and(|m| m.is_file())
+                                    })
+                                    .with_context(|| {
+                                        format!(
+                                            "Kit declaration {} references missing {name}",
+                                            rel.display()
+                                        )
+                                    })?;
+                                files.push(proxy);
+                            }
+                        }
                         files.push(rel);
                     }
                 }
@@ -504,6 +539,170 @@ fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+// A missing Kit route cache, or a forced type rebuild, allows Kit to
+// remove siblings of the generated files. Check its previous output before
+// Bun lifecycle scripts as well as before our explicit sync.
+fn kit_rebuild_metadata(project: &Path, kit: &Path, previous: &Value) -> Result<Option<PathBuf>> {
+    let Some(saved) = previous["required_files"].as_array() else {
+        return Ok(None);
+    };
+    let known = saved
+        .iter()
+        .filter_map(Value::as_str)
+        .map(Path::new)
+        .collect::<std::collections::BTreeSet<_>>();
+    let config = match kit_tsconfig(&project.join(kit)) {
+        Ok(config) => kit.join(config),
+        Err(_) => {
+            // A missing generated tsconfig/ambient file makes live detection
+            // impossible. Use the last output recorded for this package.
+            let mut configs = known.iter().copied().filter(|p| {
+                p.ends_with("tsconfig.json")
+                    && p.parent().and_then(Path::parent).is_some_and(|base| {
+                        base.ancestors()
+                            .find(|a| project.join(a).join("package.json").is_file())
+                            == Some(kit)
+                    })
+            });
+            let Some(config) = configs.next() else {
+                return Ok(None);
+            };
+            ensure!(
+                configs.next().is_none(),
+                "ambiguous previous Kit output for {}",
+                kit.display()
+            );
+            config.to_owned()
+        }
+    };
+    if !known.contains(config.as_path()) {
+        return Ok(None);
+    }
+    let types = config.parent().unwrap().join("types");
+    let mut parent = project.to_owned();
+    for part in tree::relative(&types)?.components() {
+        parent.push(part);
+        match parent.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir(),
+                "unexpected Kit directory {}",
+                parent.display()
+            ),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let cache = types.join("route_meta_data.json");
+    let metadata = match project.join(&cache).symlink_metadata() {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "unexpected Kit route metadata symlink");
+            Some(
+                serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&fs::read(
+                    project.join(&cache),
+                )?)
+                .context("unrecognized Kit route metadata; preserved")?,
+            )
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    // Even intact outputs may be rewritten when a route was edited or
+    // removed. Check their siblings before every preparation that runs Kit.
+    let mut dirs = vec![types.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(project.join(&dir))? {
+            let entry = entry?;
+            let rel = dir.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(rel);
+                continue;
+            }
+            let mut recorded = rel == cache || known.contains(rel.as_path());
+            if !recorded && kind.is_file() {
+                // The dev server or a Bun install script can generate an
+                // entire new route after the previous receipt. Verify its
+                // declaration against Kit's route metadata and source path.
+                let declaration = dir.join("$types.d.ts");
+                let stem = rel.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let proxy = matches!(
+                    stem,
+                    "proxy+page" | "proxy+layout" | "proxy+page.server" | "proxy+layout.server"
+                ) && matches!(
+                    rel.extension().and_then(|s| s.to_str()),
+                    Some("ts" | "tsx" | "js" | "jsx")
+                );
+                if (rel == declaration || proxy)
+                    && project
+                        .join(&declaration)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                {
+                    let content = fs::read_to_string(project.join(&declaration))?;
+                    let id = content
+                        .lines()
+                        .find_map(|line| line.strip_prefix("type RouteId = '")?.strip_suffix("';"));
+                    let route_dir = dir.strip_prefix(&types)?;
+                    let generated = content
+                        .starts_with("import type * as Kit from '@sveltejs/kit';")
+                        && id.is_some_and(|id| {
+                            metadata
+                                .as_ref()
+                                .is_some_and(|routes| routes.contains_key(id))
+                                && id
+                                    .strip_prefix('/')
+                                    .is_some_and(|route| route_dir.ends_with(route))
+                        })
+                        && project.join(kit).join(route_dir).is_dir();
+                    // Layout 3 omitted the proxy imported by a recorded declaration.
+                    let legacy = previous["layout"] == 3 && known.contains(declaration.as_path());
+                    recorded = (generated && rel == declaration)
+                        || ((generated || legacy)
+                            && proxy
+                            && content.contains(&format!("import('./{stem}.js')")));
+                }
+            }
+            ensure!(kind.is_file() && recorded,
+                "Kit type regeneration could remove {}; preserve it outside the generated types directory before preparing", rel.display());
+        }
+    }
+    let incomplete = known.iter().any(|path| {
+        path.starts_with(&types)
+            && !project
+                .join(path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+    });
+    if metadata.is_none()
+        || (!incomplete && (previous["layout"] == 4 || kit_required_files(project, kit).is_ok()))
+    {
+        return Ok(None);
+    }
+    Ok(Some(project.join(cache)))
+}
+
+fn sync_kit(
+    project: &Path,
+    kit: &Path,
+    previous: &Value,
+    command: Command,
+    lease: &File,
+) -> Result<()> {
+    let Some(path) = kit_rebuild_metadata(project, kit, previous)? else {
+        return run(command, "svelte-kit sync", &[lease]);
+    };
+    let stage = Temporary::create(path.parent().unwrap().parent().unwrap())?;
+    fs::rename(&path, stage.0.join("metadata"))?;
+    let result = run(command, "svelte-kit sync", &[lease]);
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        fs::rename(stage.0.join("metadata"), path)?;
+    }
+    result
+}
+
 pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let receipt = receipt(common_dir, project)?;
     let lease = crate::journal::lock(&receipt.with_extension("lock"))?;
@@ -513,7 +712,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let policy: Value = crate::journal::read(&policy(common_dir))?;
     let allowlist = local_policy(common_dir, &policy)?;
     if !allowlist.is_null() {
-        let pending = pending_configs(common_dir, project, &allowlist)?;
+        let pending = pending_configs(common_dir, project, &allowlist, false)?;
         authorize_inputs(
             common_dir,
             inputs::load_with_local_configs(common_dir, project, &pending)?,
@@ -522,6 +721,9 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     }
     let input = authorized(common_dir, project)?;
     let previous = read_receipt(&receipt)?;
+    for kit in &input.kits {
+        kit_rebuild_metadata(project, kit, &previous)?;
+    }
     let outputs: Vec<_> = input
         .modules
         .iter()
@@ -618,7 +820,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         );
         let mut command = Command::new(exe);
         command.current_dir(&cwd).arg("sync");
-        run(command, "svelte-kit sync", &[&lease])?;
+        sync_kit(project, kit, &previous, command, &lease)?;
         kit_files.extend(kit_required_files(project, kit)?);
     }
     // With unchanged inputs, a successful incremental sync must restore the
@@ -718,7 +920,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     }
     write_json(
         &receipt,
-        &json!({"schema":1, "layout":3, "key":input.readiness_key, "roots":roots, "required":required,
+        &json!({"schema":1, "layout":4, "key":input.readiness_key, "roots":roots, "required":required,
             "required_files":kit_files, "packages":installed, "package_digests":package_digests}),
     )?;
     Ok(EnvironmentReport {
@@ -736,10 +938,25 @@ pub(crate) fn tree_digest(path: &Path) -> Result<String> {
 /// an entire node_modules tree.
 pub fn outputs_present(common: &Path, project: &Path) -> Result<bool> {
     let saved = read_receipt(&receipt(common, project)?)?;
-    if saved["layout"] != 3 {
+    if saved["layout"] != 4 {
         return Ok(false);
     }
     let root = project.canonicalize()?;
+    let policy = crate::journal::read(&policy(common))?;
+    let copies = local_policy(common, &policy)?;
+    if !copies.is_null() {
+        let paths: Vec<StoredPath> = serde_json::from_value(copies["paths"].clone())?;
+        for StoredPath(path) in paths {
+            tree::real_parents(&root, tree::relative(&path)?)?;
+            if !root
+                .join(path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            {
+                return Ok(false);
+            }
+        }
+    }
     for name in ["required", "packages", "required_files"] {
         let Some(required) = saved[name].as_array() else {
             return Ok(false);
@@ -993,6 +1210,7 @@ fn pending_configs(
     common: &Path,
     project: &Path,
     cfg: &Value,
+    enabling: bool,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     let source = checked_copy_source(common, cfg)?;
     let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
@@ -1001,8 +1219,11 @@ fn pending_configs(
         if !matches!(
             rel.to_str(),
             Some(".npmrc" | "bunfig.toml" | "pnpm-workspace.yaml")
-        ) || project.join(&rel).try_exists()?
-        {
+        ) {
+            continue;
+        }
+        let present = project.join(&rel).try_exists()?;
+        if present && (!enabling || source == project) {
             continue;
         }
         tree::real_parents(&source, &rel)?;
@@ -1013,7 +1234,15 @@ fn pending_configs(
         );
         untracked(&source, &rel)?;
         untracked(project, &rel)?;
-        pending.insert(rel, fs::read(path)?);
+        let bytes = fs::read(path)?;
+        if present {
+            tree::real_parents(project, &rel)?;
+            let local = project.join(&rel);
+            ensure!(local.symlink_metadata()?.is_file() && fs::read(&local)? == bytes,
+                "{} differs from the granted copy source; enable from the source checkout or review --copy-local", local.display());
+        } else {
+            pending.insert(rel, bytes);
+        }
     }
     Ok(pending)
 }

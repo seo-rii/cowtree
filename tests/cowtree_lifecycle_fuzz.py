@@ -18,9 +18,10 @@ class Workspace:
     edited: bool = False
     ignored: bool = False
     private_ref: bool = False
+    reflog_tip: bytes = b""
 
     def removable(self):
-        return not (self.locked or self.edited or self.ignored or self.private_ref)
+        return not (self.locked or self.edited or self.ignored or self.private_ref or self.reflog_tip)
 
 
 def campaign(binary, git, root, seed, steps):
@@ -54,7 +55,7 @@ def campaign(binary, git, root, seed, steps):
         path = rng.choice(slots)
         op = rng.choice(["add", "add", "remove", "gc", "edit", "ignore", "restore",
                          "lock", "native-unlock", "repair", "run", "native-remove",
-                         "save-ref", "clear-ref"])
+                         "save-ref", "clear-ref", "abandon-commit", "anchor-commit"])
         state = active.get(path)
         trace.append((op, path.name))
         if op == "add":
@@ -84,6 +85,17 @@ def campaign(binary, git, root, seed, steps):
                 assert observed["lifecycle"] == "registration_missing", (seed, trace, observed)
                 run(binary, "repair")
                 del active[path]
+            elif op == "abandon-commit" and not state.reflog_tip:
+                base = run(git, "rev-parse", "HEAD", cwd=path).strip()
+                tip = run(git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                          "commit-tree", "HEAD^{tree}", "-p", base, "-m", f"reflog-{seed}-{step}",
+                          cwd=path).strip()
+                run(git, "update-ref", "HEAD", tip, base, cwd=path)
+                run(git, "update-ref", "HEAD", base, tip, cwd=path)
+                state.reflog_tip = tip
+            elif op == "anchor-commit" and state.reflog_tip:
+                run(git, "update-ref", f"refs/heads/saved-{step}", state.reflog_tip, cwd=path)
+                state.reflog_tip = b""
             elif op == "save-ref":
                 tip = run(git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                           "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", f"{seed}-{step}",
@@ -108,7 +120,12 @@ def campaign(binary, git, root, seed, steps):
                 state.locked = not state.locked
             elif op == "native-unlock":
                 run(git, "worktree", "unlock", path)
-                run(binary, "repair")
+                if rng.choice([False, True]):
+                    run(binary, "run", path, "--", "true")
+                else:
+                    run(binary, "repair")
+                admin = Path(os.fsdecode(run(git, "rev-parse", "--absolute-git-dir", cwd=path)[:-1]))
+                assert (admin / "locked").is_file(), (seed, trace)
 
         listing = run(git, "worktree", "list", "--porcelain", "-z").split(b"\0")
         for p in slots:
