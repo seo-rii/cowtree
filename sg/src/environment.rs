@@ -542,7 +542,12 @@ fn kit_required_files(project: &Path, kit: &Path) -> Result<Vec<PathBuf>> {
 // A missing Kit route cache, or a forced type rebuild, allows Kit to
 // remove siblings of the generated files. Check its previous output before
 // Bun lifecycle scripts as well as before our explicit sync.
-fn kit_rebuild_metadata(project: &Path, kit: &Path, previous: &Value) -> Result<Option<PathBuf>> {
+fn kit_rebuild_metadata(
+    project: &Path,
+    kit: &Path,
+    previous: &Value,
+    after_install: bool,
+) -> Result<Option<PathBuf>> {
     let Some(saved) = previous["required_files"].as_array() else {
         return Ok(None);
     };
@@ -614,27 +619,37 @@ fn kit_rebuild_metadata(project: &Path, kit: &Path, previous: &Value) -> Result<
                 continue;
             }
             let mut recorded = rel == cache || known.contains(rel.as_path());
-            if !recorded && previous["layout"] == 3 && kind.is_file() {
-                // Older receipts recorded the declaration but omitted its
-                // imported proxies. Recognize only its actual typed imports.
+            if !recorded && kind.is_file() {
+                // A Bun lifecycle script can run Kit sync and generate new
+                // routes between our two checks. The first check establishes
+                // that these unrecorded outputs were absent before install.
                 let declaration = dir.join("$types.d.ts");
                 let stem = rel.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                if known.contains(declaration.as_path())
+                let proxy = matches!(
+                    stem,
+                    "proxy+page" | "proxy+layout" | "proxy+page.server" | "proxy+layout.server"
+                ) && matches!(
+                    rel.extension().and_then(|s| s.to_str()),
+                    Some("ts" | "tsx" | "js" | "jsx")
+                );
+                if (rel == declaration || proxy)
                     && project
                         .join(&declaration)
                         .symlink_metadata()
                         .is_ok_and(|m| m.is_file())
-                    && matches!(
-                        stem,
-                        "proxy+page" | "proxy+layout" | "proxy+page.server" | "proxy+layout.server"
-                    )
-                    && matches!(
-                        rel.extension().and_then(|s| s.to_str()),
-                        Some("ts" | "tsx" | "js" | "jsx")
-                    )
                 {
-                    recorded = fs::read_to_string(project.join(declaration))?
-                        .contains(&format!("import('./{stem}.js')"));
+                    let content = fs::read_to_string(project.join(&declaration))?;
+                    let generated = after_install
+                        && content.starts_with("import type * as Kit from '@sveltejs/kit';")
+                        && content
+                            .lines()
+                            .any(|line| line.starts_with("type RouteId = "));
+                    // Layout 3 omitted the proxy imported by a recorded declaration.
+                    let legacy = previous["layout"] == 3 && known.contains(declaration.as_path());
+                    recorded = (generated && rel == declaration)
+                        || ((generated || legacy)
+                            && proxy
+                            && content.contains(&format!("import('./{stem}.js')")));
                 }
             }
             ensure!(kind.is_file() && recorded,
@@ -666,7 +681,7 @@ fn sync_kit(
     command: Command,
     lease: &File,
 ) -> Result<()> {
-    let Some(path) = kit_rebuild_metadata(project, kit, previous)? else {
+    let Some(path) = kit_rebuild_metadata(project, kit, previous, true)? else {
         return run(command, "svelte-kit sync", &[lease]);
     };
     let stage = Temporary::create(path.parent().unwrap().parent().unwrap())?;
@@ -700,7 +715,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let input = authorized(common_dir, project)?;
     let previous = read_receipt(&receipt)?;
     for kit in &input.kits {
-        kit_rebuild_metadata(project, kit, &previous)?;
+        kit_rebuild_metadata(project, kit, &previous, false)?;
     }
     let outputs: Vec<_> = input
         .modules
