@@ -452,6 +452,7 @@ pub fn apply_create(plan: CreatePlan, events: &dyn EventSink) -> Result<Workspac
     let _guard = exclusive(c, &path)?;
     let repo_guard = repo_lock(c)?;
     let repo_id = repo_identity(c)?;
+    lifecycle::migrate_retained(c)?;
     ensure!(
         !managed(c, &path)?,
         "destination already belongs to a cowtree operation"

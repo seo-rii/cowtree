@@ -64,7 +64,10 @@ registered workspace and its environment outputs.
 
 A clean `remove` retires the Git registration. The implementation preserves
 the directory and its admin metadata across the final check to protect saves
-from external writers. The report names the retained paths. For overlays,
+from external writers. The report names the retained paths. An archived
+checkout keeps its Git pointer under a guard so Git commands cannot use a
+later allocation’s index. Repair and the next managed allocation migrate
+verified pointers in archives created by earlier versions. For overlays,
 the separate upper and recovery pin are retained as well. This can cost
 disk space after removal. Inspect retained data before reclaiming it.
 Cowtree keeps a worktree during an active Git index operation and when its

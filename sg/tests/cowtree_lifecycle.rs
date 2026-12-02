@@ -685,6 +685,79 @@ echo amended > "$1"
     assert_eq!(git(&wt, &["log", "-1", "--format=%s"]).stdout, b"amended\n");
 }
 
+fn assert_retained_git_is_inert(root: &Temp, archived: &Path) {
+    let wt = root.0.join("wt");
+    let index = git(&wt, &["ls-files", "--stage", "-z"]).stdout;
+    for args in [&["status"][..], &["add", "tracked"]] {
+        let out = Command::new("git")
+            .current_dir(archived)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} accepted archived pointer");
+    }
+    assert_eq!(git(&wt, &["ls-files", "--stage", "-z"]).stdout, index);
+}
+
+#[test]
+fn retained_files_cannot_rebind_to_a_reused_git_registration() {
+    for relative in [false, true] {
+        let root = fixture();
+        let w = report(&root, &["add", "-b", "first", "../wt"]);
+        let wt = root.0.join("wt");
+        if relative {
+            fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        }
+        fs::write(wt.join("tracked"), "first branch").unwrap();
+        git(&wt, &["commit", "-aqm", "first"]);
+        let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
+        let reused = report(&root, &["add", "-b", "second", "../wt"]);
+        assert_eq!(w["git_admin_dir"], reused["git_admin_dir"]);
+        assert_retained_git_is_inert(&root, &archived);
+        assert_eq!(fs::read(archived.join("tracked")).unwrap(), b"first branch");
+    }
+}
+
+#[test]
+fn repair_and_allocation_guard_legacy_archives_once() {
+    for repair in [false, true] {
+        let root = fixture();
+        report(&root, &["add", "-b", "old", "../wt"]);
+        let wt = root.0.join("wt");
+        let link = fs::read(wt.join(".git")).unwrap();
+        let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
+        fs::write(archived.join(".git"), &link).unwrap();
+        if repair {
+            report(&root, &["repair"]);
+        }
+        report(&root, &["add", "-b", "next", "../wt"]);
+        assert_retained_git_is_inert(&root, &archived);
+        assert!(fs::read(archived.join(".git")).unwrap().ends_with(&link));
+        report(&root, &["repair"]);
+    }
+}
+
+#[test]
+fn legacy_archive_migration_preserves_a_new_registered_checkout_at_the_archive_path() {
+    let root = fixture();
+    let repo = root.0.join("repo");
+    report(&root, &["add", "-b", "old", "../wt"]);
+    let archived = path_in(&report(&root, &["remove", "../wt"]), "retained_files");
+    fs::rename(&archived, root.0.join("original-archive")).unwrap();
+    git(&repo, &["worktree", "add", "-b", "new", "../wt"]);
+    git(
+        &repo,
+        &["worktree", "move", "../wt", archived.to_str().unwrap()],
+    );
+    let link = fs::read(archived.join(".git")).unwrap();
+    report(&root, &["repair"]);
+    assert_eq!(fs::read(archived.join(".git")).unwrap(), link);
+    assert_eq!(
+        git(&archived, &["branch", "--show-current"]).stdout,
+        b"new\n"
+    );
+}
+
 #[test]
 fn late_save_through_open_file_descriptor_reaches_retained_tree() {
     use std::io::Write;
@@ -1011,6 +1084,8 @@ exec git "$@"
         .output()
         .unwrap());
     assert_eq!(archived_index.stdout, index);
+    report(&root, &["add", "-b", "replacement", "../wt"]);
+    assert_retained_git_is_inert(&root, &archived_files);
     git(
         &root.0.join("repo"),
         &["show-ref", "--verify", "refs/heads/feature"],
