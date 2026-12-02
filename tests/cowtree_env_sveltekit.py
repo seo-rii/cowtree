@@ -175,11 +175,11 @@ def exercise(binary, root, custom_out_dir=False):
         assert refused.returncode and b"proxy+notes.ts" in refused.stderr
         assert user_file.read_text() == "// private notes" and proxy.is_file()
         moved = route_source.with_name("changed-route")
-        route_source.rename(moved)
+        shutil.move(route_source, moved)
         refused = subprocess.run([binary, "prepare", target], cwd=project, env=env, capture_output=True)
         assert refused.returncode and b"proxy+notes.ts" in refused.stderr
         assert user_file.read_text() == "// private notes" and proxy.is_file()
-        moved.rename(route_source)
+        shutil.move(moved, route_source)
         user_file.unlink()
         run(binary, "prepare", target)
         user_file.write_text("// private notes")
