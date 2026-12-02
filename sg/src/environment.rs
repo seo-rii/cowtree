@@ -926,6 +926,7 @@ fn refresh_copy_source(common: &Path, project: &Path, cfg: Value) -> Result<Valu
     if cfg.is_null() {
         return Ok(cfg);
     }
+    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
     let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
     let paths: Vec<_> = paths.into_iter().map(|p| p.0).collect();
     // Re-enabling from a different checkout keeps the original source.

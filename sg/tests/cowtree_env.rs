@@ -548,6 +548,19 @@ fn local_resolver_config_is_authorized_before_copy_and_survives_relocation() -> 
     f.ok(&["eject", "../initial"])?;
     f.git(&["worktree", "remove", "--force", "../initial"])?;
 
+    // A pre-identity grant in the old schema remains usable in place.
+    let policy_file = f.repo.join(".git/cowtree/bun-policy.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&policy_file)?)?;
+    legacy["copy_local"]
+        .as_object_mut()
+        .unwrap()
+        .remove("source_id");
+    fs::write(&policy_file, serde_json::to_vec(&legacy)?)?;
+    f.ok(&["add", "--detach", "../legacy"])?;
+    assert_eq!(fs::read(f.root.join("legacy/.npmrc"))?, original);
+    f.ok(&["eject", "../legacy"])?;
+    f.git(&["worktree", "remove", "--force", "../legacy"])?;
+    f.ok(&["enable", "--preset", "bun-sveltekit"])?;
     let renamed = f.root.join("renamed-primary");
     fs::rename(&f.repo, &renamed)?;
     f.repo = renamed;
