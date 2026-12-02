@@ -47,7 +47,16 @@ installs a systemd user timer that invokes the same command after login.
 Mounts must be visible in the requesting shell's mount namespace. A service
 in a different namespace reports the conflict and preserves the layers.
 From the main checkout, status reports an unmounted ready overlay as
-`offline`. Running repair or run inside its guarded directory resolves the
+offline. For a missing linked checkout or admin directory, status reports
+`registration_missing`. If another registration occupies the path, it
+reports `registration_changed`. Both observations keep the recorded
+workspace identity and report Git readiness as `unavailable`.
+After an external Git removal, repair marks an ordinary checkout or clone
+`externally_removed` when its path and admin entry are both absent and
+Git lists no worktree there. The journal and manifest retain its UUID.
+If either entry survives, repair keeps the record for inspection.
+
+For an offline overlay, running repair or run inside its guarded directory resolves the
 workspace through the user repository index and remounts it. A repository
 leaves this index after creation is disabled and its last managed workspace
 is ejected or retired. `doctor --deep` verifies source seals and checks a

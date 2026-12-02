@@ -79,3 +79,78 @@ fn managed_provider_preserves_its_string_path_contract_before_creating_refs() {
     success(&removed);
     assert_eq!(removed.stdout, printed);
 }
+
+#[test]
+fn missing_registration_is_observed_before_repair_releases_the_path() {
+    let f = Fixture::new();
+    let create = || {
+        json(
+            cowtree(&f)
+                .args(["--json", "add", "--detach", "../topic", "HEAD"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let w = create();
+    let status = || {
+        json(
+            cowtree(&f)
+                .args(["--json", "status", "../topic"])
+                .output()
+                .unwrap(),
+        )[0]
+        .clone()
+    };
+    git(&f.repo, &["worktree", "unlock", "../topic"]);
+    git(&f.repo, &["worktree", "remove", "../topic"]);
+    assert_eq!(status()["lifecycle"], "registration_missing");
+    assert_eq!(status()["git_readiness"], "unavailable");
+    assert_eq!(status()["workspace_id"], w["workspace_id"]);
+    let report = json(cowtree(&f).args(["--json", "repair"]).output().unwrap());
+    assert_eq!(report[0]["state"], "externally_removed");
+    let manifest = f
+        .repo
+        .join(".git/cowtree/workspaces")
+        .join(format!("{}.json", w["workspace_id"].as_str().unwrap()));
+    assert!(manifest.is_file());
+    assert_ne!(create()["workspace_id"], w["workspace_id"]);
+}
+
+#[test]
+fn repair_keeps_partial_or_replaced_registrations_and_their_files() {
+    let f = Fixture::new();
+    success(
+        &cowtree(&f)
+            .args(["add", "--detach", "../topic", "HEAD"])
+            .output()
+            .unwrap(),
+    );
+    let path = f.root.join("topic");
+    let parked = f.root.join("parked");
+    fs::rename(&path, &parked).unwrap();
+    let observe = || {
+        json(
+            cowtree(&f)
+                .args(["--json", "status", "../topic"])
+                .output()
+                .unwrap(),
+        )[0]
+        .clone()
+    };
+    assert_eq!(observe()["lifecycle"], "registration_missing");
+    assert!(!cowtree(&f).arg("repair").output().unwrap().status.success());
+    fs::rename(&parked, &path).unwrap();
+    assert_eq!(observe()["git_readiness"], "ready");
+
+    git(&f.repo, &["worktree", "unlock", "../topic"]);
+    git(&f.repo, &["worktree", "remove", "../topic"]);
+    git(
+        &f.repo,
+        &["worktree", "add", "--detach", "../topic", "HEAD"],
+    );
+    fs::write(path.join("local-data"), b"replacement").unwrap();
+    assert_eq!(observe()["lifecycle"], "registration_changed");
+    assert!(!cowtree(&f).arg("repair").output().unwrap().status.success());
+    assert_eq!(fs::read(path.join("local-data")).unwrap(), b"replacement");
+    git(&path, &["rev-parse", "--verify", "HEAD"]);
+}

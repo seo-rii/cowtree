@@ -319,7 +319,10 @@ fn stage(
 }
 
 pub(crate) fn retired(phase: &str) -> bool {
-    matches!(phase, "rejected" | "removed" | "ejected")
+    matches!(
+        phase,
+        "rejected" | "removed" | "externally_removed" | "ejected"
+    )
 }
 
 pub fn workspaces(c: &GitContext) -> Result<Vec<WorkspaceHandle>> {
@@ -760,6 +763,44 @@ fn ready_locked(
     Ok(w)
 }
 
+// A dangling symlink is still an occupied entry. Access and I/O errors
+// must remain distinguishable from proven absence.
+fn missing_entry(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| format!("inspect {:?}", path)),
+    }
+}
+
+fn record_external_removal(c: &GitContext, w: &mut WorkspaceHandle) -> Result<bool> {
+    if !matches!(w.backend.as_str(), "git-checkout" | "cow-clone")
+        || w.dependency_lower.is_some()
+        || w.git_admin_dir.parent() != Some(c.common_dir.join("worktrees").as_path())
+        || !missing_entry(&w.git_admin_dir)?
+        || !missing_entry(&w.path)?
+    {
+        return Ok(false);
+    }
+    let registrations = output(c.command().args(["worktree", "list", "--porcelain", "-z"]))?;
+    let still_registered = registrations
+        .split(|b| *b == 0)
+        .filter_map(|line| line.strip_prefix(b"worktree "))
+        .any(|path| path == w.path.as_os_str().as_bytes());
+    ensure!(
+        !still_registered,
+        "CWT_RECOVERY_REQUIRED Git still registers {:?}",
+        w.path
+    );
+    w.operation_id = Uuid::new_v4().to_string();
+    w.git_readiness = "unavailable".into();
+    w.environment_readiness = "unavailable".into();
+    w.manager_lock = false;
+    w.degraded_reason = Some("Git registration and worktree disappeared outside cowtree".into());
+    stage(c, w, "externally_removed", &())?;
+    Ok(true)
+}
+
 pub fn status(c: &GitContext, p: Option<&Path>) -> Result<Vec<WorkspaceHandle>> {
     let mut list = match p {
         Some(p) => vec![require(c, p)?],
@@ -771,6 +812,24 @@ pub fn status(c: &GitContext, p: Option<&Path>) -> Result<Vec<WorkspaceHandle>> 
             && !worktree::healthy_registered(&c.common_dir, &w.path)?
         {
             w.lifecycle = "offline".into();
+        } else if w.git_readiness == "ready"
+            && !w.lifecycle.starts_with("eject_")
+            && w.lifecycle != "removing"
+        {
+            if let Err(error) = verify_registration(c, w) {
+                let missing =
+                    missing_entry(&w.git_admin_dir)? || missing_entry(&w.path.join(".git"))?;
+                w.lifecycle = if missing {
+                    "registration_missing"
+                } else {
+                    "registration_changed"
+                }
+                .into();
+                w.git_readiness = "unavailable".into();
+                w.environment_readiness = "unavailable".into();
+                w.degraded_reason = Some(format!("{error:#}"));
+                continue;
+            }
         }
         if w.environment_readiness == "ready"
             && (environment::current_key(&c.common_dir, &w.path)

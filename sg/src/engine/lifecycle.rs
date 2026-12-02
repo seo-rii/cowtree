@@ -107,7 +107,11 @@ pub fn reconcile(c: &GitContext) -> Result<Vec<serde_json::Value>> {
         w = require(c, &w.path)?;
         let result = (|| -> Result<()> {
             match w.lifecycle.as_str() {
-                "ready" | "environment_failed" | "hook_failed" => health(c, &w)?,
+                "ready" | "environment_failed" | "hook_failed" => {
+                    if !record_external_removal(c, &mut w)? {
+                        health(c, &w)?;
+                    }
+                }
                 "prepared"
                 | "registration_uncertain"
                 | "git_registered"
