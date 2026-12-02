@@ -566,6 +566,23 @@ fn local_resolver_config_is_authorized_before_copy_and_survives_relocation() -> 
         "--copy-local",
         ".npmrc",
     ])?;
+    f.git(&["worktree", "add", "--detach", "../native"])?;
+    let linked = f.root.join("native");
+    let enable_in_linked = || -> Result<Output> {
+        Ok(f.command(env!("CARGO_BIN_EXE_cowtree"))?
+            .current_dir(&linked)
+            .args(["enable", "--preset", "bun-sveltekit"])
+            .output()?)
+    };
+    assert!(enable_in_linked()?.status.success());
+    assert!(!linked.join(".npmrc").exists());
+    let saved = fs::read(f.repo.join(".git/cowtree/bun-policy.json"))?;
+    fs::write(linked.join(".npmrc"), b"fund=false")?;
+    assert!(!enable_in_linked()?.status.success());
+    assert_eq!(
+        fs::read(f.repo.join(".git/cowtree/bun-policy.json"))?,
+        saved
+    );
     f.ok(&["add", "--detach", "../initial"])?;
     let wt = f.root.join("initial");
     assert_eq!(fs::read(wt.join(".npmrc"))?, original);

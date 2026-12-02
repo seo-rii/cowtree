@@ -68,7 +68,6 @@ pub fn enable(common_dir: &Path, project: &Path) -> Result<()> {
 }
 
 pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -> Result<()> {
-    let input = load(common_dir, project)?;
     let current = policy(common_dir);
     let old: Value = if current.try_exists()? {
         crate::journal::read(&current)?
@@ -79,6 +78,12 @@ pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -
         refresh_copy_source(common_dir, project, local_policy(common_dir, &old)?)?
     } else {
         validate_local(common_dir, project, paths)?
+    };
+    let input = if allowlist.is_null() {
+        load(common_dir, project)?
+    } else {
+        let pending = pending_configs(common_dir, project, &allowlist, true)?;
+        inputs::load_with_local_configs(common_dir, project, &pending)?
     };
     eprintln!("Bun/SvelteKit preparation permits bun install --frozen-lockfile --backend copyfile and each project's installed svelte-kit sync.");
     for (name, script) in &input.scripts {
@@ -513,7 +518,7 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
     let policy: Value = crate::journal::read(&policy(common_dir))?;
     let allowlist = local_policy(common_dir, &policy)?;
     if !allowlist.is_null() {
-        let pending = pending_configs(common_dir, project, &allowlist)?;
+        let pending = pending_configs(common_dir, project, &allowlist, false)?;
         authorize_inputs(
             common_dir,
             inputs::load_with_local_configs(common_dir, project, &pending)?,
@@ -1008,6 +1013,7 @@ fn pending_configs(
     common: &Path,
     project: &Path,
     cfg: &Value,
+    enabling: bool,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     let source = checked_copy_source(common, cfg)?;
     let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
@@ -1016,8 +1022,11 @@ fn pending_configs(
         if !matches!(
             rel.to_str(),
             Some(".npmrc" | "bunfig.toml" | "pnpm-workspace.yaml")
-        ) || project.join(&rel).try_exists()?
-        {
+        ) {
+            continue;
+        }
+        let present = project.join(&rel).try_exists()?;
+        if present && (!enabling || source == project) {
             continue;
         }
         tree::real_parents(&source, &rel)?;
@@ -1028,7 +1037,15 @@ fn pending_configs(
         );
         untracked(&source, &rel)?;
         untracked(project, &rel)?;
-        pending.insert(rel, fs::read(path)?);
+        let bytes = fs::read(path)?;
+        if present {
+            tree::real_parents(project, &rel)?;
+            let local = project.join(&rel);
+            ensure!(local.symlink_metadata()?.is_file() && fs::read(&local)? == bytes,
+                "{} differs from the granted copy source; enable from the source checkout or review --copy-local", local.display());
+        } else {
+            pending.insert(rel, bytes);
+        }
     }
     Ok(pending)
 }
