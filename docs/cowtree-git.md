@@ -36,7 +36,7 @@ original.
 
 | Command | Behavior |
 | --- | --- |
-| `git worktree add PATH [REF]` | Uses Git to infer the branch and register the final destination. |
+| `git worktree add PATH [REF]` | Uses Git to infer the branch and register the final destination. An add using an unborn HEAD as its default start is delegated to native Git and follows that Git version’s orphan-branch behavior. |
 | `git worktree add -b BRANCH PATH [REF]`, `git worktree add --detach PATH [REF]` | Uses Git registration, managed materialization, and the repository's readiness level. A `--` before a leading-dash path is supported. |
 | `git worktree add --no-checkout ...`, `-B`, forced add, other creation options | Invokes native Git with the original arguments. These worktrees remain unmanaged. |
 | `git worktree list --porcelain -z` | Returns native Git output, including the Git lock held by a managed worktree. |

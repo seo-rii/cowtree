@@ -390,12 +390,24 @@ pub fn dispatch(args: &[OsString]) -> Result<i32> {
         };
         match verb.as_bytes() {
             b"add" if call.supported && engine::enabled(&ctx) => {
-                let Some(path) = add_path(operands) else {
+                let Some((path, start)) = add_operands(operands) else {
                     return pass();
                 };
+                // Newer Git can infer --orphan when no starting commit
+                // exists. Only Git can register and populate an unborn HEAD.
+                if start.is_none_or(|s| s == "HEAD")
+                    && !ctx
+                        .command()
+                        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+                        .output()?
+                        .status
+                        .success()
+                {
+                    return pass();
+                }
                 let request = CreateRequest {
                     args: operands.to_vec(),
-                    path,
+                    path: PathBuf::from(path),
                     level: engine::default_level(&ctx)?,
                 };
                 engine::apply_create(engine::plan_create(&ctx, request)?, &())?;

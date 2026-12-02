@@ -406,3 +406,68 @@ fn a_relative_hook_directory_can_supply_an_index_hook_only_in_the_target_commit(
         );
     }
 }
+
+#[test]
+fn creation_on_an_unborn_head_matches_the_installed_gits_inference() {
+    let f = Fixture::new();
+    f.configure();
+    for (case, options) in [
+        ("infer", vec![]),
+        ("new", vec!["-b", "feature"]),
+        ("detached", vec!["--detach"]),
+    ] {
+        let mut results = Vec::new();
+        for (kind, git) in [
+            ("native", &f.original),
+            ("managed", &f.root.join("bin/git")),
+        ] {
+            let base = f.root.join(kind).join(case);
+            let repo = base.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            ok(f.cmd(&f.original)
+                .current_dir(&repo)
+                .args(["init", "-q", "-b", "main"]));
+            ok(f.cmd(env!("CARGO_BIN_EXE_cowtree"))
+                .current_dir(&repo)
+                .arg("enable"));
+            let out = f
+                .cmd(git)
+                .current_dir(&repo)
+                .args(["worktree", "add"])
+                .args(&options)
+                .arg("../topic")
+                .output()
+                .unwrap();
+            let state = if out.status.success() {
+                let target = base.join("topic");
+                let head = ok(f
+                    .cmd(&f.original)
+                    .current_dir(&target)
+                    .args(["symbolic-ref", "HEAD"]));
+                assert!(!f
+                    .cmd(&f.original)
+                    .current_dir(&target)
+                    .args(["rev-parse", "--verify", "HEAD"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+                Some(head.stdout)
+            } else {
+                assert!(!base.join("topic").exists());
+                None
+            };
+            assert!(!repo.join(".git/cowtree/workspaces").exists());
+            results.push((out.status.code(), state, out.stderr));
+        }
+        assert_eq!(results[0], results[1], "{case}");
+    }
+
+    // An explicit existing base is fully manageable even if the invoking
+    // checkout itself has just switched to an unborn branch.
+    f.git(["checkout", "--orphan", "unborn"]);
+    ok(f.shim()
+        .args(["worktree", "add", "--detach", "../existing", "main"]));
+    ok(f.cmd(env!("CARGO_BIN_EXE_cowtree"))
+        .args(["status", "../existing"]));
+}
