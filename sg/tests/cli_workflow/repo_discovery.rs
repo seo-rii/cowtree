@@ -408,3 +408,34 @@ fn a_nested_repository_that_is_not_a_submodule_keeps_its_own_root() {
         fixture.repo.canonicalize().unwrap().join(".simgit/inner")
     );
 }
+
+#[test]
+fn submodules_with_lossy_name_collisions_get_independent_default_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new();
+    let mut roots = Vec::new();
+    for name in [b"module-\xfe", b"module-\xff"] {
+        let name = OsStr::from_bytes(name);
+        success(
+            &isolated("git")
+                .current_dir(&fixture.repo)
+                .args(["-c", "protocol.file.allow=always", "submodule", "add", "-q"])
+                .arg(&fixture.repo)
+                .arg(name)
+                .output()
+                .unwrap(),
+        );
+        let sub = fixture.repo.join(name);
+        success(
+            &isolated(env!("CARGO_BIN_EXE_cowtree"))
+                .current_dir(&sub)
+                .env("HOME", &fixture.root)
+                .arg("enable")
+                .output()
+                .unwrap(),
+        );
+        roots.push(default_parent(&fixture, &sub, "shared-name"));
+    }
+    assert_ne!(roots[0], roots[1]);
+}

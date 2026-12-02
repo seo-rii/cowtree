@@ -216,7 +216,11 @@ fn find_superproject(main_worktree: &Path, common_git_dir: &Path) -> Option<Supe
     let module_dir = format!(
         "{}-{}",
         flatten_path_component(&relative.to_string_lossy()),
-        short_digest(canonical_path(common_git_dir).to_string_lossy().as_bytes())
+        short_digest(
+            canonical_path(common_git_dir)
+                .as_os_str()
+                .as_encoded_bytes()
+        )
     );
     Some(Superproject {
         working_tree,
