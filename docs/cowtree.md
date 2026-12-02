@@ -84,10 +84,9 @@ Cowtree keeps a worktree during an active Git index operation and when its
 only protecting ref belongs to the worktree itself. This includes commits
 saved in private refs after switching back to a branch. Preserve these
 commits on a shared branch or tag before removing the worktree. Removal also
-checks old and new commit IDs in the worktree's reflog, so switching back
-to a branch keeps detached work recoverable. A private
-ref pointing to a tag object, tree, or blob can be preserved by copying the
-ref to a shared tag. For tracked files marked assume-unchanged or skip-worktree, cowtree
+checks old and new object IDs in its reflogs, so switching back to a branch
+keeps detached work recoverable. Preserve a tag object, tree, or blob from
+a private ref or reflog by pointing a shared tag at its object ID. For tracked files marked assume-unchanged or skip-worktree, cowtree
 checks the working bytes through a private Git index before retirement.
 Edits in those files prevent removal. Repair and launch restore a missing
 manager lock and report a conflicting native user lock.

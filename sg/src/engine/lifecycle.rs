@@ -520,39 +520,37 @@ fn check_protected_refs(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
 fn check_reflog(c: &GitContext, w: &WorkspaceHandle) -> Result<()> {
     use std::process::Stdio;
 
+    // Keep explicitly named blobs, trees and tag objects along with commits.
+    // A depth-zero tree filter skips the ordinary file graph of every commit.
+    const WALK: [&str; 6] = [
+        "--no-replace-objects",
+        "rev-list",
+        "--single-worktree",
+        "--objects",
+        "--no-object-names",
+        "--filter=tree:0",
+    ];
     let mut roots = c
         .at(&w.git_admin_dir)
-        .args([
-            "--no-replace-objects",
-            "rev-list",
-            "--single-worktree",
-            "--reflog",
-            "--no-walk=unsorted",
-        ])
+        .args(WALK)
+        .args(["--reflog", "--no-walk=unsorted"])
         .stdout(Stdio::piped())
         .spawn()?;
     let lost = output(
         c.at(&c.common_dir)
-            .args([
-                "--no-replace-objects",
-                "rev-list",
-                "--single-worktree",
-                "--max-count=1",
-                "--not",
-                "--all",
-                "--reflog",
-                "--stdin",
-            ])
+            .args(WALK)
+            .args(["--max-count=1", "--not", "--all", "--reflog", "--stdin"])
             .stdin(roots.stdout.take().context("missing reflog pipe")?),
     );
     let status = roots.wait()?;
     let lost = lost?;
     success(status).context("inspect worktree reflog")?;
-    ensure!(
-        lost.is_empty(),
-        "worktree reflog protects commit {}; preserve it on a shared branch or tag before removal",
-        String::from_utf8_lossy(&lost).trim_end()
-    );
+    if let Some(oid) = lost.split(|&b| b == b'\n').find(|line| !line.is_empty()) {
+        bail!(
+            "worktree reflog protects object {}; preserve it on a shared branch or tag before removal",
+            String::from_utf8_lossy(oid)
+        );
+    }
     Ok(())
 }
 

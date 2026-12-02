@@ -588,6 +588,51 @@ fn reflog_only_detached_commits_keep_the_ephemeral_registration() {
 }
 
 #[test]
+fn a_private_reflogs_old_blob_tree_or_tag_survives_retirement_checks() {
+    for kind in ["blob", "tree", "tag"] {
+        let root = fixture();
+        let repo = root.0.join("repo");
+        git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        let w = report(&root, &["add", "--ephemeral", "-b", "feature", "../wt"]);
+        let wt = root.0.join("wt");
+        fs::write(wt.join("tracked"), b"uncommitted content").unwrap();
+        git(&wt, &["add", "tracked"]);
+        let object = match kind {
+            "blob" => git(&wt, &["rev-parse", ":tracked"]),
+            "tree" => git(&wt, &["write-tree"]),
+            _ => {
+                git(&wt, &["tag", "-a", "-m", "annotation", "temporary"]);
+                let object = git(&wt, &["rev-parse", "temporary"]);
+                git(&wt, &["tag", "-d", "temporary"]);
+                object
+            }
+        };
+        let oid = String::from_utf8(object.stdout).unwrap();
+        let oid = oid.trim();
+        git(&wt, &["reset", "--hard", "HEAD"]);
+        let private = "refs/worktree/snapshot";
+        git(&wt, &["update-ref", "--create-reflog", private, oid]);
+        git(&wt, &["update-ref", private, "HEAD"]);
+        let preview = || {
+            let out = git(&repo, &["prune", "--dry-run", "--expire=now"]);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(!preview().contains(oid));
+        refused(&root, &["remove", "../wt"], oid);
+        assert_eq!(
+            report(&root, &["gc"])["kept"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        git(&repo, &["update-ref", "refs/tags/saved", oid]);
+        assert_eq!(
+            report(&root, &["gc"])["retired"][0]["workspace_id"],
+            w["workspace_id"]
+        );
+        assert!(!preview().contains(oid));
+    }
+}
+
+#[test]
 fn private_annotated_tag_needs_its_tag_object_preserved() {
     let root = fixture();
     let repo = root.0.join("repo");
