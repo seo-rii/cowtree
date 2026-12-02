@@ -6,10 +6,11 @@ mod tree;
 use anyhow::{bail, ensure, Context, Result};
 use inputs::{load, Inputs};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -75,7 +76,7 @@ pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -
         Value::Null
     };
     let allowlist = if paths.is_empty() {
-        local_policy(common_dir, &old)?
+        refresh_copy_source(common_dir, project, local_policy(common_dir, &old)?)?
     } else {
         validate_local(common_dir, project, paths)?
     };
@@ -94,7 +95,11 @@ pub fn enable_with_paths(common_dir: &Path, project: &Path, paths: &[PathBuf]) -
 }
 
 fn authorized(common: &Path, project: &Path) -> Result<Inputs> {
-    let mut input = load(common, project)?;
+    let input = load(common, project)?;
+    authorize_inputs(common, input)
+}
+
+fn authorize_inputs(common: &Path, mut input: Inputs) -> Result<Inputs> {
     let saved: Value = serde_json::from_slice(
         &fs::read(policy(common)).context("enable the bun-sveltekit preset first")?,
     )?;
@@ -472,11 +477,15 @@ pub fn prepare(common_dir: &Path, project: &Path) -> Result<EnvironmentReport> {
         .context("CWT_WORKSPACE_BUSY environment preparation")?;
     let policy: Value = crate::journal::read(&policy(common_dir))?;
     let allowlist = local_policy(common_dir, &policy)?;
-    let mut input = authorized(common_dir, project)?;
     if !allowlist.is_null() {
+        let pending = pending_configs(common_dir, project, &allowlist)?;
+        authorize_inputs(
+            common_dir,
+            inputs::load_with_local_configs(common_dir, project, &pending)?,
+        )?;
         copy_local(common_dir, project, &allowlist)?;
-        input = authorized(common_dir, project)?;
     }
+    let input = authorized(common_dir, project)?;
     let previous = read_receipt(&receipt)?;
     let outputs: Vec<_> = input
         .modules
@@ -811,7 +820,8 @@ pub fn allow_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<(
 
 fn validate_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<Value> {
     let source = project.canonicalize()?;
-    receipt(common, &source)?;
+    let admin = receipt(common, &source)?;
+    let location = source.metadata()?;
     for path in paths {
         tree::real_parents(&source, path)?;
         ensure!(
@@ -827,7 +837,72 @@ fn validate_local(common: &Path, project: &Path, paths: &[PathBuf]) -> Result<Va
         untracked(&source, path)?;
     }
     let paths = paths.iter().cloned().map(StoredPath).collect::<Vec<_>>();
-    Ok(json!({"schema":1,"source":StoredPath(source),"paths":paths}))
+    Ok(
+        json!({"schema":1, "source":StoredPath(source), "paths":paths,
+        "primary": admin.parent() == Some(common.canonicalize()?.as_path()),
+        "directory": [location.dev(), location.ino()]}),
+    )
+}
+
+fn refresh_copy_source(common: &Path, project: &Path, cfg: Value) -> Result<Value> {
+    if cfg.is_null() {
+        return Ok(cfg);
+    }
+    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
+    let StoredPath(old) = serde_json::from_value(cfg["source"].clone())?;
+    let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
+    let paths: Vec<_> = paths.into_iter().map(|p| p.0).collect();
+    // Re-enabling from a different linked checkout must keep the original
+    // source. Bind a moved source only with evidence of its original identity.
+    let source = if old.is_dir()
+        && receipt(common, &old).is_ok()
+        && (cfg["directory"].is_null() || {
+            let meta = old.metadata()?;
+            cfg["directory"] == json!([meta.dev(), meta.ino()])
+        }) {
+        old
+    } else {
+        let root = project.canonicalize()?;
+        let meta = root.metadata()?;
+        let same_checkout = cfg["directory"] == json!([meta.dev(), meta.ino()]);
+        let relocated_primary = cfg["primary"] == true
+            && receipt(common, &root)?.parent() == Some(common.canonicalize()?.as_path());
+        ensure!(same_checkout || relocated_primary,
+            "local copy source moved; enable with the explicit --copy-local paths to select a new source");
+        root
+    };
+    validate_local(common, &source, &paths)
+}
+
+fn pending_configs(
+    common: &Path,
+    project: &Path,
+    cfg: &Value,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    ensure!(cfg["schema"] == 1, "unknown local allowlist schema");
+    let StoredPath(source) = serde_json::from_value(cfg["source"].clone())?;
+    receipt(common, &source)?;
+    let paths: Vec<StoredPath> = serde_json::from_value(cfg["paths"].clone())?;
+    let mut pending = BTreeMap::new();
+    for StoredPath(rel) in paths {
+        if !matches!(
+            rel.to_str(),
+            Some(".npmrc" | "bunfig.toml" | "pnpm-workspace.yaml")
+        ) || project.join(&rel).try_exists()?
+        {
+            continue;
+        }
+        tree::real_parents(&source, &rel)?;
+        let path = source.join(&rel);
+        ensure!(
+            path.symlink_metadata()?.is_file(),
+            "non-regular allowlist source"
+        );
+        untracked(&source, &rel)?;
+        untracked(project, &rel)?;
+        pending.insert(rel, fs::read(path)?);
+    }
+    Ok(pending)
 }
 
 fn local_policy(common: &Path, saved: &Value) -> Result<Value> {

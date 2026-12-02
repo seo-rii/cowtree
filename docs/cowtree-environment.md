@@ -17,7 +17,12 @@ their own edits on subsequent prepares. Copied local files have mode 0600 and
 remain protected on removal. The copy allowlist lives under the common Git
 directory and applies to this clone. Changing the allowlist invalidates ready
 environments so the next prepare can copy newly granted files. A failed grant
-does not enable a previously disabled repository.
+does not enable a previously disabled repository. When an allowlisted package
+manager configuration such as `.npmrc` is missing at the destination,
+preparation validates the proposed configuration before copying it and checks
+the live grant again before installation. Re-enabling after a move updates the
+copy source when cowtree can verify the original checkout. Supply the explicit
+`--copy-local` paths to select a different source.
 
 ## Readiness
 

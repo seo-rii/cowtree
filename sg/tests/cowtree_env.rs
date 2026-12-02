@@ -501,6 +501,46 @@ fn local_grant_change_applies_to_ready_worktree_and_preserves_destination_edits(
 }
 
 #[test]
+fn local_resolver_config_is_authorized_before_copy_and_survives_relocation() -> Result<()> {
+    let mut f = BunProject::new()?;
+    f.commit()?;
+    let original = b"save-exact=true\n";
+    fs::write(f.repo.join(".npmrc"), original)?;
+    f.ok(&[
+        "enable",
+        "--preset",
+        "bun-sveltekit",
+        "--copy-local",
+        ".npmrc",
+    ])?;
+    f.ok(&["add", "--detach", "../initial"])?;
+    let wt = f.root.join("initial");
+    assert_eq!(fs::read(wt.join(".npmrc"))?, original);
+    fs::write(wt.join(".npmrc"), b"changed=true")?;
+    assert!(!f.cowtree(&["prepare", "../initial"])?.status.success());
+    assert_eq!(fs::read(wt.join(".npmrc"))?, b"changed=true");
+    f.ok(&["eject", "../initial"])?;
+    f.git(&["worktree", "remove", "--force", "../initial"])?;
+
+    let renamed = f.root.join("renamed-primary");
+    fs::rename(&f.repo, &renamed)?;
+    f.repo = renamed;
+    f.ok(&["enable", "--preset", "bun-sveltekit"])?;
+    f.ok(&["add", "--detach", "../next"])?;
+    let next = f.root.join("next");
+    assert_eq!(fs::read(next.join(".npmrc"))?, original);
+    fs::remove_file(next.join(".npmrc"))?;
+    fs::write(
+        next.join("package.json"),
+        r#"{"name":"fixture","scripts":{"postinstall":"touch UNAPPROVED"}}"#,
+    )?;
+    assert!(!f.cowtree(&["prepare", "../next"])?.status.success());
+    assert!(!next.join(".npmrc").exists());
+    assert!(!next.join("UNAPPROVED").exists());
+    Ok(())
+}
+
+#[test]
 fn matcher_deletion_invalidates_custom_kit_output() -> Result<()> {
     let f = BunProject::new()?;
     fs::write(f.root.join("kit-fixture"), "")?;

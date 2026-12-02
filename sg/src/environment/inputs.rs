@@ -188,6 +188,17 @@ fn has_config(path: &Path) -> Result<bool> {
 }
 
 pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
+    load_with_local_configs(common, project, &BTreeMap::new())
+}
+
+// Prior to copying any local file, authorize the effective checkout as it
+// will look after publication. Only explicitly granted resolver configs may
+// fill missing inputs. The post-copy pass reads the actual workspace again.
+pub(super) fn load_with_local_configs(
+    common: &Path,
+    project: &Path,
+    pending: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<Inputs> {
     let project = project.canonicalize()?;
     let repo: Value = serde_json::from_slice(&fs::read(common.join("cowtree/repo.json"))?)?;
     let id = repo["repo_id"]
@@ -510,6 +521,9 @@ pub(super) fn load(common: &Path, project: &Path) -> Result<Inputs> {
                 tree::field(&mut grant, &bytes);
             }
             configs.push(project.join(rel));
+        } else if let Some(bytes) = pending.get(rel) {
+            tree::field(&mut grant, name.as_bytes());
+            tree::field(&mut grant, bytes);
         }
     }
     for path in configs {
